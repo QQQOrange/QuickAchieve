@@ -21,6 +21,14 @@ param(
 #   在 Stop 下会把那条 stderr 当成终止错误，构建脚本直接崩在这里。
 #   关键步骤一律用 $LASTEXITCODE / try-catch 显式判（见下面各步）。
 $ErrorActionPreference = 'Continue'
+
+# Node 的输出是 UTF-8，而 PowerShell 5.1 默认按 OEM 代码页解码 —— 不设这个，
+# `node tools/test-ui.js` 打印的「全部通过」会被读成乱码，第 2 步永远判失败。
+# 注意：只设 Console.OutputEncoding（解码用），不要设 $OutputEncoding ——
+#   带 BOM 的 UTF-8 会往 `git credential fill` 的 stdin 里塞 BOM，
+#   git 会报 "refusing to work with credential missing protocol field"，
+#   于是 tag 推上去了、Release 建不出来。
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
 $Repo = Split-Path -Parent $PSScriptRoot
 $Tag = "v$Version"
 $Exe = Join-Path $Repo 'target\release\QuickAchieve.exe'

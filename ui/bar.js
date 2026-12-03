@@ -1002,9 +1002,6 @@ function applyThemePayload(p) {
     stage.style.removeProperty('--qs-bg');
 
     stage.classList.toggle('qs-dark', !!payload.dark);
-    /* v3.0：横条背景是「薄亚克力」（系统 DWM 材质），tint 的亮/暗两套参数
-     * 只能由这边告诉 Rust —— `theme = page` 时明暗要读当前页面，Rust 推不出来。 */
-    syncBackdrop();
     // 顺序要紧：先挂类再同步背景，读到的 --qs-bg 才是新极性那套
     syncBarBg();
     // 强制一次样式结算，让新颜色**这一帧**就生效，然后摘掉 qs-instant
@@ -1044,19 +1041,10 @@ function syncBarBg() {
         stage.style.removeProperty('--qs-bg-fill');
         return;
     }
-    /* v3.0：横条背景交给系统的**薄亚克力**（DWM 合成器算，见 win::apply_acrylic），
-     * 所以底色只留一层薄 tint —— 压到 0.55：
-     *   · 再高就把 DWM 的模糊盖住了（亚克力等于白做，又变回一块实色板）；
-     *   · 再低横条在亮色壁纸上会看不清图标（浅色皮肤 + 白底网页尤其明显）。
-     * 0.55 是拿 Files 的 LuminosityOpacity（亮 0.44 / 暗 0.64）折中出来的起点，
-     * 真机上看着不对就调这一个数。
-     *
-     * ⚠ 这里**不再**是"底色自身的 alpha 原样透传"（v3.0 之前那套口径）：
-     *   `--qs-bg-fill` 的 alpha 现在恒 = 0.55，不再是 1.000。
-     *   真要调横条整体的浓淡，仍然用「横条不透明度」那颗滑块 —— 它管的是
-     *   `--qs-alpha`（整个 .bar 的 opacity），30%~100% 照常有效；
-     *   亚克力本来就是半透明材质，两者叠加才是最终观感。 */
-    const a = c.a * 0.55;
+    /* 背景色由 JS 算好一个完整的 rgba 写进 --qs-bg-fill，alpha 就是**底色自身
+     * 的 alpha**（CSS 两套是 hex，恒 1.000）—— "不透明度滑块是唯一的透明度
+     * 控制"这条口径分毫没动。 */
+    const a = c.a;
     stage.style.setProperty('--qs-bg-fill',
         'rgba(' + c.r + ', ' + c.g + ', ' + c.b + ', ' + a.toFixed(3) + ')');
     /* v2.23.131：这里原本还要算两颗磨砂变量 —— `--qs-bar-fill`（磨砂样式下
@@ -3215,7 +3203,7 @@ function togglePanel(force) {
     requestAnimationFrame(() => setTimeout(pushLayout, 0));
 }
 
-// v2.23.131：`glassRefit()` 与它的调用点已删除 —— 背景不再按窗口矩形抓纹理（v3.0 起交给系统亚克力），无需重抓。
+// v2.23.131：`glassRefit()` 与它的调用点已删除 —— 背景不再按窗口矩形抓纹理，无需重抓。
 
 /* 引擎面板的一次搜索。
  *
@@ -5581,36 +5569,6 @@ let hoverTipShown = false;
 function hoverTipDark() {
     const stage = document.querySelector('.stage');
     return !!(stage && stage.classList.contains('qs-dark'));
-}
-
-/** 把当前明暗告诉 Rust，让它给窗口上对应的亚克力 tint。
- *
- *  去重：`applyThemePayload` 每次配置广播、每次弹出都会跑，明暗没变就不重复
- *  发 IPC —— 系统材质重设一次要重新合成，肉眼能看出闪。
- *
- *  ⚠ 去重标记（`lastBackdropDark`）**只在 IPC 成功之后**才写：
- *  偶发失败（主进程正忙 / 命令还没注册好）时留着旧值，下次主题变化还会重试一次；
- *  代价是"系统永久不支持亚克力"的机器上，每次主题变化都会多一次注定失败的 IPC ——
- *  那是几百字节的一次调用，比"偶发失败之后再也不敢发"划算得多。
- *
- *  ⚠ v3.0.1：这里原来写的是 `isDark()` —— 那个函数**全仓没有定义**，
- *  于是每次 `qs://theme` 都抛 ReferenceError，`syncBarBg()` / `qs-instant`
- *  清理 / `invoke('set_bar_backdrop')` 全被跳过（表现：切主题后横条底色不更新、
- *  过渡动画永久失效、亚克力命令一次都没发出去）。
- *  改用同文件的 `hoverTipDark()`：它读的就是 `.stage.qs-dark`，而调用点在
- *  `applyThemePayload` 里**已经 toggle 完这个类之后**，读类是对的。
- *
- *  ⚠ `invoke` 返回的是 **Promise**，失败走的是 reject 而不是同步 throw ——
- *  原来包在 `try/catch` 里等于没接（还会在控制台留一条未处理的 rejection）。
- *  必须用 `.catch()`。
- */
-let lastBackdropDark = null;
-function syncBackdrop() {
-    const dark = hoverTipDark();
-    if (dark === lastBackdropDark) return;
-    invoke('set_bar_backdrop', { dark })
-        .then(() => { lastBackdropDark = dark; })
-        .catch(() => { });
 }
 
 /** 收起提示，并把原生 title **还回去**（我们只是暂时摘掉它防重复）。 */

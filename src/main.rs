@@ -15289,24 +15289,6 @@ pub(crate) fn parse_hotkey(s: &str) -> Option<(bool, bool, bool, bool, u32)> {
     }
 }
 
-
-/// 把横条背景换成「薄亚克力」—— 交给系统的 DWM，不自己画。
-///
-/// 参数照抄 Files 的 Thin Acrylic 配方（见 `win::apply_acrylic`）。
-/// 由前端在主题变化后调用：明暗只有前端知道（`theme = "page"` 要读当前
-/// 页面/软件的 UI 深浅，Rust 侧推算不出来）。
-///
-/// 返回 false = 系统不吃这套（Win10 1803 之前 / 某些远程桌面会话）。
-/// 前端不用管 —— 底板本来就有半透明色，没有亚克力也照常显示。
-#[crate::t::command]
-fn set_bar_backdrop(dark: bool) -> bool {
-    let h = bar_hwnd();
-    if h.0.is_null() {
-        return false;
-    }
-    crate::win::apply_acrylic(h, dark)
-}
-
 /// 全局快捷键唤起收藏夹：弹一条贴鼠标的横条，并让前端把收藏面板打开。
 /// 面板里没有指定目录 → 前端把所有一级目录都列出来。
 fn show_fav_panel_bar() {
@@ -19388,7 +19370,6 @@ fn main() {
             focus_bar,
             hide_bar,
             set_fav_pinned,            open_search,
-        set_bar_backdrop,
             open_link,
             open_links,
             pick_icon,

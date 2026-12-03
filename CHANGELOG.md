@@ -6,6 +6,28 @@
 ---
 
 
+## v3.0.2 — 2026-12-03
+
+> 修复 v3.0.1 引入的方形背景回归：横条与网格页回到普通的实色圆角底板，不再使用任何系统材质。
+
+### 修复
+
+- **移除 DWM 薄亚克力**（`SetWindowCompositionAttribute` + `ACCENT_ENABLE_ACRYLICBLURBEHIND`）。
+  它按**窗口矩形**上材质，不认识 CSS 的 `border-radius`，圆角外面因此被填成一块方框；
+  横条与网格页共用同一个窗口，所以两处同时出现。v3.0 的方向本来就是"不用玻璃/亚克力"，
+  这次把整条链路（前端 invoke、Rust 命令、win.rs FFI）一起删掉，不留死代码。
+- **横条底色 alpha 恢复为 1（实色）**，`--qs-bg-fill` 不再乘 0.55；
+  「横条不透明度」仍是唯一的透明度控制。
+- 测试断言同步恢复（`tools/test-ui.js` 两处 alpha=1），并做了反向验证：
+  把实现改回 0.55 时这两条断言会失败。
+
+### 工具
+
+- `tools/release.ps1`：控制台固定按 UTF-8 解码 Node 输出，且不再用带 BOM 的 UTF-8
+  污染 `git credential fill` 的 stdin —— 修掉发版第 2 步（中文判定读成乱码）与
+  第 6 步（`missing protocol field`，tag 已推但 Release 建不出来）的两处失败。
+
+
 ## v3.0.1 — 2026-12-03
 
 > 安全与数据保护批次：堵住三条「不可信输入 / 远端产物」链路，补齐破坏性操作的护栏，
