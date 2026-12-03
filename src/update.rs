@@ -970,6 +970,16 @@ fn sources(info: &UpdateInfo) -> Vec<(String, bool)> {
 /// 从**文件**重算 SHA，而不是复用下载过程里的增量 hash —— 续传时前面那段
 /// 字节不在本次流里，增量 hash 必然对不上。13 MB 重读一遍几十毫秒，
 /// 换来一段不会出错的代码。
+///
+/// # 为什么"没有哈希"要直接拒绝（v3.0.1）
+///
+/// 旧行为是 `if !info.sha256.is_empty() { 比哈希 }` —— 也就是说**缺哈希就只比大小**。
+/// 对一个"要下载下来然后执行"的安装包来说，这等于把安全判据降级成"字节数对了就行"：
+/// 任何能改应答体的人（被投毒的镜像 / 中间人 / 恶意 302）只要让大小一致，
+/// 就能让程序执行任意代码。
+///
+/// 现在的口径：**没有 SHA256 就不装**。哈希由发布方的 release 元数据提供，
+/// 正常情况下永远有；真没有就是"来源不可信"，报错让用户去手动下载更诚实。
 fn verify_file(path: &Path, info: &UpdateInfo) -> Result<(), String> {
     use std::io::Read;
     use sha2::Digest;
@@ -991,14 +1001,17 @@ fn verify_file(path: &Path, info: &UpdateInfo) -> Result<(), String> {
     if info.size > 0 && len != info.size {
         return Err(format!("更新包大小不对（期望 {}，实际 {len}）", info.size));
     }
-    if !info.sha256.is_empty() {
-        let got = format!("{:X}", hasher.finalize());
-        if got != info.sha256 {
-            return Err(format!(
-                "更新包校验失败（SHA256 对不上）：期望 {}，实际 {got}",
-                info.sha256
-            ));
-        }
+    /* v3.0.1：**空哈希不再降级成"只比大小"**（旧代码是 `if !is_empty() { 比 }`）。
+     * 更新包是要被执行的文件，缺哈希就等于没有完整性判据，必须拒绝。 */
+    if info.sha256.trim().is_empty() {
+        return Err("更新包没有提供 SHA256，已拒绝安装".to_string());
+    }
+    let got = format!("{:X}", hasher.finalize());
+    if got != info.sha256.trim().to_ascii_uppercase() {
+        return Err(format!(
+            "更新包校验失败（SHA256 对不上）：期望 {}，实际 {got}",
+            info.sha256
+        ));
     }
     Ok(())
 }
@@ -1183,6 +1196,17 @@ pub fn download(
     let srcs = sources(info);
     if srcs.is_empty() {
         return Err("这个版本没有可用的下载地址 —— 请点「用浏览器下载」".to_string());
+    }
+    /* v3.0.1：**没有哈希就干脆别下**。
+     *
+     * 校验那一步（`verify_file`）已经会拒绝空哈希；但如果等到下完 13MB 才报错，
+     * 用户看到的是"下载完了又失败"，而且断点会被判定作废、下次再点还白下。
+     * 所以在动手之前就返回，并明确告诉他怎么办（走浏览器下载，自己核对）。 */
+    if info.sha256.trim().is_empty() {
+        return Err(
+            "这个版本的发布说明里没有 SHA256，已拒绝自动下载安装 —— 请点「用浏览器下载」"
+                .to_string(),
+        );
     }
     // 新一轮开始：把上一轮"取消"留下的标志清掉（见 clear_cancel 的注释）
     clear_cancel();
@@ -1687,10 +1711,73 @@ mod tests {
             sha_from_notes(low),
             "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
         );
-        // 没有就空串（调用方退回比体积）
+        /* 没有就空串。v3.0.1 起空串的含义变了：**不是"退回比体积"**，
+         * 而是"这个版本没有完整性判据"—— `download` 与 `verify_file` 都会直接拒绝。 */
         assert_eq!(sha_from_notes("这段说明里没有校验值"), "");
         // 长度不够的十六进制串不能当校验值（否则会拿一个残缺值去比，永远不等）
         assert_eq!(sha_from_notes("sha256: abcdef"), "");
+    }
+
+    /* ── v3.0.1：**空哈希不再降级成"只比大小"** ─────────────────────
+     *
+     * 旧代码是 `if !info.sha256.is_empty() { 比哈希 }` —— 缺哈希时只校验体积。
+     * 更新包会被执行，这等于"只要字节数对就装"。下面两条钉住新口径：
+     *   ① `verify_file` 对空哈希必须报错（且错误信息要能让用户看懂）
+     *   ② `download` 必须在**动手下载之前**就拒绝（不然白下 13MB） */
+
+    #[test]
+    fn 空哈希的更新包必须被拒() {
+        let p = std::env::temp_dir().join(format!(
+            "qs-update-nohash-{}.bin",
+            std::process::id()
+        ));
+        let body = b"pretend-this-is-an-installer";
+        std::fs::write(&p, body).expect("写测试文件");
+
+        let mut info = dl_info();
+        info.size = body.len() as u64; // 大小**故意对上**：旧逻辑会放行
+        info.sha256 = String::new();
+
+        let err = verify_file(&p, &info).expect_err("空哈希必须被拒绝，不能只看大小放行");
+        let _ = std::fs::remove_file(&p);
+        assert!(
+            err.contains("SHA256") && err.contains("拒绝"),
+            "错误信息要说明是缺哈希：{err}"
+        );
+    }
+
+    /// 哈希对不上必须报错（这是原来就有的语义，顺手钉住，防止改坏）
+    #[test]
+    fn 哈希不符的更新包必须被拒() {
+        let p = std::env::temp_dir()
+            .join(format!("qs-update-badhash-{}.bin", std::process::id()));
+        let body = b"pretend-this-is-an-installer";
+        std::fs::write(&p, body).expect("写测试文件");
+
+        let mut info = dl_info();
+        info.size = body.len() as u64;
+        info.sha256 = "0".repeat(64); // 64 位、格式合法、内容一定不对
+
+        let err = verify_file(&p, &info).expect_err("哈希不符必须被拒绝");
+        let _ = std::fs::remove_file(&p);
+        assert!(err.contains("SHA256"), "错误信息要提到 SHA256：{err}");
+    }
+
+    /// 空哈希在 `download` 的入口就被挡住 —— 一个字节都不该去请求
+    #[test]
+    fn 空哈希不下载直接报错() {
+        let mut info = dl_info();
+        // 一个**必然连不上**的地址：如果它还去下载，就会失败在"连不上"，
+        // 而不是失败在"没有哈希" —— 用它来区分"是否提前返回"
+        info.url = "http://127.0.0.1:1/QuickAchieve.exe".into();
+        info.size = 1024;
+        info.sha256 = String::new();
+
+        let err = download(&info, &mut |_, _| {}).expect_err("空哈希不该开始下载");
+        assert!(
+            err.contains("SHA256"),
+            "错误必须指向缺哈希（而不是网络错误）：{err}"
+        );
     }
 
     #[test]

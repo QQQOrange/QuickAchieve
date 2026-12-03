@@ -50,7 +50,19 @@ pub(crate) use bar_geo::{bar_rects, is_bar_inner, is_bar_outer, is_bar_shown, mo
 ///     ① 用默认互斥体名，撞上正在运行的正式版 → 静默 exit(0)，看起来像"双击没反应"；
 ///     ② 继续往下走的话还会把 `HKCU\...\Run` 的开机自启改成指向测试版。
 ///   这两条都不能发生，所以测试版直接把"提权"和"自启"关掉。
-pub const QS_LITE_PORTABLE: bool = true;
+///
+/// # v3.0.1：改成**显式 feature**（以前这里是写死的 `true`）
+///
+/// 写死 `true` 的后果是：`release.ps1` / `release.yml` 都是裸 `cargo build --release`，
+/// 于是**对外发布的每一版**都在跑测试版行为 —— 跳过旧配置迁移、强制开日志、
+/// 默认 OCR 从在线引擎改成本地。发布版和本地测试版根本不是同一套代码路径，
+/// "我这边好好的"和"用户那边不对"就永远对不上。
+///
+/// 现在：**正式发布不带这个 feature**（`Cargo.toml` 里 `default = []`，
+/// 两个发布脚本也都不加 feature，所以默认就是正式版行为）；
+/// 本地要模拟测试版构建时显式加：
+///     cargo build --release --features lite-portable
+pub const QS_LITE_PORTABLE: bool = cfg!(feature = "lite-portable");
 
 /// 跑的是诊断探针（`--restore-probe` 这类 run-and-exit 模式）。
 ///
@@ -5225,6 +5237,53 @@ fn picked_file(dlg: rfd::FileDialog) -> Option<std::path::PathBuf> {
 /// 否则得让用户重新选一遍文件，还得先跟他解释为什么。
 static IMPORT_PENDING: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
+/// 导入前的一次原生确认（`rfd::MessageDialog`）。返回 `true` = 用户选了「是」。
+///
+/// # 为什么要有这一步（v3.0.1）
+///
+/// 一份 `.qsconf` 勾了 `apps` / `secrets` 组之后，能往本机塞**外部软件的启动项**
+/// 和**密钥**。这两样一旦被一份来路不明的文件改掉：
+///   · 「外部软件」会出现在横条上，用户点一下就是执行文件里指定的程序；
+///   · 「密钥」换了之后，所有网盘 / GitHub 请求都走对方的账号。
+/// 所以在这条路上补一次"你确定吗"，并且要求用户**看见分组名**再决定。
+///
+/// ⚠ 对话框必须回主线程开：`rfd` 在后台线程弹窗时 DWM 会给前台窗口做 Ghost
+///   替身，表现是整个界面没反应（见 `pick_app` 上面那段注释）。
+///   `import_apply` 目前都在主线程被调，`run_on_main_thread` 在主线程上是当场
+///   内联执行的，`recv` 只是把结果取回来；将来若有人从工作线程调也照样能工作。
+fn confirm_import_risky(groups: &[&str]) -> bool {
+    let body = format!(
+        "本次导入会覆盖这些分组：{}\n\n\
+         ⚠ 其中包含「外部软件 / 密钥」，只应从可信来源导入。\n\
+         外部软件的启动参数与管理员身份不会被导入（需要你自己再配一遍）。\n\n\
+         确定继续导入吗？",
+        groups.join("、")
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let show = move || {
+        let r = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("导入配置")
+            .set_description(&body)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        let _ = tx.send(matches!(r, rfd::MessageDialogResult::Yes));
+    };
+    let Some(app) = APP.get() else {
+        /* 没有窗口 = 没有用户可以问。**宁可不导入**：这一步的整个意义就是
+         * "让用户看着分组名点头"，问不到就不该替他决定。 */
+        win::log("import: 没有窗口，无法弹确认框，已放弃导入");
+        return false;
+    };
+    if app.run_on_main_thread(show).is_err() {
+        win::log("import: 确认框投递主线程失败，已放弃导入");
+        return false;
+    }
+    // 300 秒和 pick_app 同口径：用户可能停下来读这几行字
+    rx.recv_timeout(std::time::Duration::from_secs(300))
+        .unwrap_or(false)
+}
+
 /// 把读出来的那份数据灌进配置（明文 / 解密之后共用这一段）。
 ///
 /// ⚠ **合并式**而不是覆盖式：只把文件里带的那些键灌回去，别的键原样留着。
@@ -5240,6 +5299,27 @@ fn import_apply(items: Vec<String>, data: Value) -> Result<(), String> {
         .iter()
         .filter_map(|id| export::find_group(id).map(|g| g.name))
         .collect();
+    /* v3.0.1：**高风险分组要先征得同意**。
+     *
+     * 位置很讲究：必须在灌键之前、而且**不能端着配置锁**（`st().cfg.lock()`）
+     * 弹窗 —— 用户盯着对话框的那几十秒里，主线程上别的命令也得能读配置。
+     *
+     * 哪三组算"高风险"（判据是"这份文件能替用户做的、他事后看不出来的事"）：
+     *   · `apps`  —— 往横条上加一格"外部软件"，点一下就是执行文件里写的程序；
+     *   · `secrets` —— GitHub 个人访问令牌，换了之后所有请求都走对方账号；
+     *   · `backupSettings` —— WebDAV 地址 + 账号 + 密码 + 备份密码。它比前两组更阴：
+     *     把 WebDAV 指到攻击者的服务器，之后每次同步都是**主动把配置送出去**，
+     *     而界面上的地址看起来仍然是一个正常的 https 链接。
+     *     （这条是比任务单上"apps / secrets"多出来的一项，理由就是上面这行。） */
+    let risky: Vec<&str> = ["apps", "secrets", "backupSettings"]
+        .iter()
+        .filter(|id| items.iter().any(|x| x == **id))
+        .filter_map(|id| export::find_group(id).map(|g| g.name))
+        .collect();
+    if !risky.is_empty() && !confirm_import_risky(&risky) {
+        win::log("import_items: 用户在确认框上取消（含外部软件/密钥）");
+        return Err("已取消导入".to_string());
+    }
     /* 令牌有没有被这份文件换掉 —— 必须在灌键**之前**记下来。
      *
      * 为什么要专门说一句：一份别人给的 `.qsconf` 只要勾了 secrets 组，
@@ -5260,6 +5340,34 @@ fn import_apply(items: Vec<String>, data: Value) -> Result<(), String> {
         //   两条导入路用同一套解析，是"导入结果可预期"的前提 —— 自己再写
         //   一份的话，同一个键在备份恢复和明文导入里会读出两种结果。
         settings_apply::apply_view(&data, &mut cfg);
+        /* v3.0.1：**外来文件里的外部软件要再过一遍清洗**（见
+         * `settings_apply::sanitize_imported_apps` 的注释）。
+         *
+         * 为什么放在这里而不是 `apply_view` 里：那个函数也被「恢复备份 / 云端同步」
+         * 用着，而那两条搬的是**用户自己的**配置 —— 用户给欧路词典配的
+         * `-w {query}` 和「以管理员运行」必须原样回来。只有"导入一份别人给的文件"
+         * 这条路上的 args/admin 才是不可信的（文件里写 `args:"/c 任意命令"` +
+         * `admin:true`，用户点一下横条就等于用 UAC 跑了它指定的命令）。
+         *
+         * 地址同样要校验：`javascript:` 之类协议进了 url，点一下就是执行脚本。 */
+        {
+            let apps = std::mem::take(&mut cfg.apps);
+            let (clean, dropped) = settings_apply::sanitize_imported_apps(apps);
+            if dropped > 0 {
+                win::log(&format!(
+                    "import_items: 外部软件里有 {dropped} 条地址不合法，已跳过"
+                ));
+            }
+            cfg.apps = clean;
+            /* id 被重发之后，`bar_list` 里那条旧的 `@app:<旧id>` 成了悬空哨兵 ——
+             * 再剪一次，别让横条上留一格点了没反应的死格子。 */
+            let pruned = config::prune_dangling_app_sentinels(&mut cfg);
+            if pruned > 0 {
+                win::log(&format!(
+                    "import_items: 剪掉 {pruned} 个指向被丢弃/换 id 外部软件的横条哨兵"
+                ));
+            }
+        }
         let after = cfg.github_token.trim().to_string();
         if !after.is_empty() && after != token_before {
             win::log("import_items: 个人访问令牌被文件里的值替换");
@@ -13773,6 +13881,13 @@ fn open_icon_edit_win(key: &str, src: String, vector: bool) -> bool {
                         crate::t::WindowEvent::CloseRequested { .. } | crate::t::WindowEvent::Destroyed
                     ) {
                         iconedit::clear_session();
+                        /* v3.0.1：顺手把常驻的 ONNX 会话也放掉。
+                         * 以前只有「新模型进来 + 超过 2 个」才 FIFO 淘汰，
+                         * 用户换着试两个大模型后进程一直背着 ~400MB，窗口关掉也不还。 */
+                        let n = crate::aimatte::release_all();
+                        if n > 0 {
+                            win::log(&format!("iconedit: 已释放 {n} 个 ONNX 会话"));
+                        }
                     }
                 });
                 // 兜底：ready 信号 2.5 秒没来也亮出来，不能开着看不见
@@ -15174,6 +15289,24 @@ pub(crate) fn parse_hotkey(s: &str) -> Option<(bool, bool, bool, bool, u32)> {
     }
 }
 
+
+/// 把横条背景换成「薄亚克力」—— 交给系统的 DWM，不自己画。
+///
+/// 参数照抄 Files 的 Thin Acrylic 配方（见 `win::apply_acrylic`）。
+/// 由前端在主题变化后调用：明暗只有前端知道（`theme = "page"` 要读当前
+/// 页面/软件的 UI 深浅，Rust 侧推算不出来）。
+///
+/// 返回 false = 系统不吃这套（Win10 1803 之前 / 某些远程桌面会话）。
+/// 前端不用管 —— 底板本来就有半透明色，没有亚克力也照常显示。
+#[crate::t::command]
+fn set_bar_backdrop(dark: bool) -> bool {
+    let h = bar_hwnd();
+    if h.0.is_null() {
+        return false;
+    }
+    crate::win::apply_acrylic(h, dark)
+}
+
 /// 全局快捷键唤起收藏夹：弹一条贴鼠标的横条，并让前端把收藏面板打开。
 /// 面板里没有指定目录 → 前端把所有一级目录都列出来。
 fn show_fav_panel_bar() {
@@ -16190,6 +16323,24 @@ fn go_fetch_title(url: &str) -> Option<String> {
 
 /// 从程序/快捷方式里抠一张图标（256px → 128px PNG data URL）。失败返回空串。
 fn go_icon_from_exe(path: &str) -> String {
+    /* ⚠ v3.0.1：这里补一次 COM 初始化。
+     *
+     * `extract_app_icon` 的兜底那条（`SHGetFileInfoW`）**要求调用线程先初始化 COM**
+     * —— 取 `.lnk` 的图标、以及直读资源失败时都会走到它。
+     * 以前 `go_detect` 只在同步命令里跑（主线程，COM 早就由 tao 初始化好了）；
+     * 现在 `shortcut_detect` / `shortcut_add` / `shortcut_update` 都是 async，
+     * 跑在 `t.rs` 的**工作线程**上，那几个线程没有 COM —— 不补这一句，
+     * 快捷方式的图标就永远是空的。
+     *
+     * 已经在 STA 的线程上再调 MTA 只会返回 `RPC_E_CHANGED_MODE`（吞掉即可，公寓不变），
+     * 所以对主线程无害；而"主线程在 tao 之前被改成 MTA"那种致命情况不可能发生 ——
+     * 这几条命令只会在事件循环起来之后被调用（同 `win::lnk_target` 的口径）。 */
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+    }
     let Some((w, h, rgba)) = win::extract_app_icon(path, 128) else {
         return String::new();
     };
@@ -16294,8 +16445,13 @@ fn go_dup(cfg: &Config, kind: &str, target: &str, skip: Option<&str>) -> Option<
 }
 
 /// 给设置页的"识别"按钮：把一条输入判成 app / url / file 并带回预填信息。
+///
+/// ⚠ v3.0.1：**必须是 async**。`go_detect` 认出网址后会去抓标题
+/// （`go_fetch_title`，2.5 秒连接 / 5 秒总超时，最多试 3 轮），同步命令跑在
+/// **主线程**上就是"点一下识别，整个设置页卡十几秒"。async 命令由
+/// `t.rs` 丢到工作线程（见 `run_ipc` 里那段 v2.23.13 的注释）。
 #[crate::t::command]
-fn shortcut_detect(input: String) -> GoDetect {
+async fn shortcut_detect(input: String) -> GoDetect {
     let d = go_detect(&input);
     win::log(&format!(
         "shortcut_detect: kind={} 长度={} {}",
@@ -16311,8 +16467,10 @@ fn shortcut_detect(input: String) -> GoDetect {
 /// 用在两处：
 ///   ① `go_detect` 里自动填备注（添加网址时用户不用手写）；
 ///   ② 设置页「重新抓标题」按钮 —— 改了地址、或第一次没抓到时手动重试。
+///
+/// ⚠ v3.0.1：`async` 的理由同上 —— 这条**本身**就是纯网络（最长十几秒）。
 #[crate::t::command]
-fn url_title(url: String) -> Result<String, String> {
+async fn url_title(url: String) -> Result<String, String> {
     let raw = go_strip_quotes(&url);
     let Some(u) = go_url_of(&raw) else {
         return Err("这不是一个网址".into());
@@ -16321,8 +16479,12 @@ fn url_title(url: String) -> Result<String, String> {
 }
 
 /// 保存一条直达入口。`name` / `note` / `icon` 留空就用识别结果。
+///
+/// ⚠ v3.0.1：`async` —— 里面先 `go_detect`（可能抓标题，十几秒），
+/// 抓到之后才去拿配置锁。**锁只在后面那段**：抓标题期间不能端着配置锁，
+/// 否则主线程上别的命令（读配置刷界面）会被一起卡住。
 #[crate::t::command]
-fn shortcut_add(
+async fn shortcut_add(
     input: String,
     name: Option<String>,
     note: Option<String>,
@@ -16366,14 +16528,32 @@ fn shortcut_add(
 }
 
 /// 编辑：名称 / 备注 / 图标 / 目标都能改；改了目标会重新识别与校验。
+///
+/// ⚠ v3.0.1：`async` —— 改目标时要重新 `go_detect`（可能抓标题，最长十几秒）。
+///
+/// 顺序很关键：**先识别、后拿配置锁**。识别是纯网络，把配置锁端过这十几秒的话，
+/// 主线程上任何要读配置的地方（横条刷新走 `cfg_snapshot`）都会被一起堵住 ——
+/// 那就等于把"主线程卡住"换成了"配置锁卡住"，问题没解决只是换了个地方。
 #[crate::t::command]
-fn shortcut_update(
+async fn shortcut_update(
     id: String,
     name: Option<String>,
     note: Option<String>,
     icon: Option<String>,
     target: Option<String>,
 ) -> Result<(), String> {
+    /* ① 可能联网的那一段：不碰配置、不碰锁 */
+    let detected = match target {
+        Some(t) => {
+            let d = go_detect(&t);
+            if !d.error.is_empty() {
+                return Err(d.error);
+            }
+            Some(d)
+        }
+        None => None,
+    };
+    /* ② 落库这一段：拿锁 → 复查（入口可能在这十几秒里被删了）→ 写回 */
     let mut cfg = match st().cfg.lock() {
         Ok(c) => c,
         Err(_) => return Err("内部状态异常，请重开设置页".into()),
@@ -16384,11 +16564,7 @@ fn shortcut_update(
     // 先算新值，任何一步失败都直接返回，**不动原对象**（不留半改状态）
     let mut kind = cfg.shortcuts[pos].kind.clone();
     let mut tgt = cfg.shortcuts[pos].target.clone();
-    if let Some(t) = target {
-        let d = go_detect(&t);
-        if !d.error.is_empty() {
-            return Err(d.error);
-        }
+    if let Some(d) = detected {
         if let Some(dup) = go_dup(&cfg, &d.kind, &d.target, Some(&id)) {
             return Err(format!("「{dup}」已经指向同一个目标了"));
         }
@@ -16521,7 +16697,7 @@ fn shortcut_open(id: String) -> Result<(), String> {
 
 /// 把图标写进某条入口：`spec` 可以是 data URL、http(s) 图片地址、本地文件路径。
 #[crate::t::command]
-fn shortcut_set_icon(id: String, spec: String) -> Result<String, String> {
+async fn shortcut_set_icon(id: String, spec: String) -> Result<String, String> {
     let spec = spec.trim().to_string();
     if spec.is_empty() {
         return Err("图标地址是空的".into());
@@ -16598,7 +16774,7 @@ fn shortcut_set_icon(id: String, spec: String) -> Result<String, String> {
 
 /// 用文件对话框挑一张本地图片当图标（挑完直接落库，返回 data URL）。
 #[crate::t::command]
-fn shortcut_pick_icon(id: String, app: AppHandle) -> Result<String, String> {
+async fn shortcut_pick_icon(id: String, app: AppHandle) -> Result<String, String> {
     let (tx, rx) = std::sync::mpsc::channel::<Option<std::path::PathBuf>>();
     let _ = app.run_on_main_thread(move || {
         let picked = rfd::FileDialog::new()
@@ -16613,7 +16789,7 @@ fn shortcut_pick_icon(id: String, app: AppHandle) -> Result<String, String> {
     let Some(path) = picked else {
         return Err("已取消".into());
     };
-    shortcut_set_icon(id, path.to_string_lossy().to_string())
+    shortcut_set_icon(id, path.to_string_lossy().to_string()).await
 }
 
 fn add_app_impl(cfg: &mut Config, name: &str, url: &str, kind: &str) -> Result<String, String> {
@@ -17034,6 +17210,8 @@ fn reset_all() {
      *   · 先按惯例留一份 `before-restore` 快照（点错了能退回来）；
      *   · 保留备份密码（`backup_password` / `backup.key`）—— 那不是"设置"，
      *     是解开历史备份的钥匙；
+     *   · 保留启动密码（`startup_password_hash`，v3.0.1 补）—— 那是安全锁，
+     *     一次"恢复默认"不该顺手把它解除；
      *   · 图标文件**不删**（只是配置里不再引用它们，留在盘上没有坏处）。 */
     stash_before_restore("恢复全部默认");
     {
@@ -17041,13 +17219,33 @@ fn reset_all() {
             Ok(c) => c,
             Err(_) => return,
         };
+        /* 这两样**不属于"设置"**，重置时原样带过去：
+         *   · `backup_password` 是解开历史备份的钥匙（丢了等于本机所有旧备份作废，
+         *     见上面 ①）；
+         *   · `startup_password_hash` 是启动密码（启动时要输入的那把锁）。
+         *     它被清空的话，一次"恢复默认"就把用户自己设的口令**默默解除了** ——
+         *     这在共享电脑上是最糟的后果，而用户点这个按钮时想的是"把界面调回原样"。
+         *     要清口令就回设置页关一次，那是个明确的动作。 */
         let keep_pw = cfg.backup_password.clone();
+        let keep_lock = cfg.startup_password_hash.clone();
         *cfg = Config::default();
         cfg.backup_password = keep_pw;
+        cfg.startup_password_hash = keep_lock;
         config::save(&cfg);
     }
+    /* v3.0.1：**开机自启 / 提权偏好也要跟着关掉**。
+     *
+     * 它们描述的是"这台机器的真实状态"（HKCU 的 Run 项、`elevate.pref` 文件），
+     * 不只是配置里的两个 bool。只重置配置的话，机器上的 Run 项还在 →
+     * 设置里显示"关"、实际每次开机照样自启，而且再没有代码去清它
+     * （和 `restore_from_text` 漏那一步是同一个坑，那边已修）。
+     * `Config::default()` 的两项都是关，所以这里直接传 false。 */
+    crate::autostart::apply(false, false);
+    write_local_elevate_pref(false);
     broadcast();
-    win::log("reset_all: 已恢复默认设置（备份密码与图标文件保留，并留了恢复前快照）");
+    win::log(
+        "reset_all: 已恢复默认设置（备份密码、启动密码与图标文件保留，已关闭开机自启，并留了恢复前快照）",
+    );
 }
 
 /* ================================================================== */
@@ -18448,10 +18646,29 @@ fn main() {
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
         if !dir.is_empty() {
+            /* v3.0.1：**先证明这个目录真是我们建的**，再删。
+             *
+             * 这段代码是"传什么删什么"：`--clean-webview C:\Windows` 也会照删。
+             * 助手进程虽然是我们自己拉起来的，但命令行参数不是可信边界
+             * （快捷方式可改、别的程序也能按这个名字起进程）。所以判据收在
+             * `config::is_webview_tmp_dir`：父目录必须是 %TEMP%、名字带前缀。
+             *
+             * 这里**早于日志初始化**（见上面那段注释），所以拒绝原因只能
+             * `eprintln!` —— 写日志会有一套目录/文件的初始化，不能在这个点碰。 */
+            let p = std::path::Path::new(&dir);
+            // 已经不在了（上一次删成功了）：静默返回，不算"拒绝"
+            if !p.exists() {
+                return;
+            }
+            if !crate::config::is_webview_tmp_dir(p) {
+                eprintln!(
+                    "clean-webview: 拒绝删除（不是本程序的临时缓存目录）：{dir}"
+                );
+                return;
+            }
             if pid != 0 {
                 win::wait_process_exit(pid, 20_000);
             }
-            let p = std::path::Path::new(&dir);
             for _ in 0..10 {
                 if !p.exists() || std::fs::remove_dir_all(p).is_ok() {
                     break;
@@ -19171,6 +19388,7 @@ fn main() {
             focus_bar,
             hide_bar,
             set_fav_pinned,            open_search,
+        set_bar_backdrop,
             open_link,
             open_links,
             pick_icon,
@@ -19460,13 +19678,22 @@ fn main() {
                     win::log("first-run: 这次是开机自启拉起的，跳过引导与设置窗（等用户自己打开）");
                 } else {
                     win::log("first-run: 全新安装，弹引导 + 打开设置");
+                    let guide_app = handle.clone();
                     std::thread::spawn(move || {
                         // 等一会儿：WebView2 环境初始化 + 托盘图标挂上都要时间
                         std::thread::sleep(Duration::from_millis(1200));
-                        crate::trayhost::balloon(
-                            "Quick Achieve 已经在托盘里运行",
-                            "选中任意软件里的文字就会弹出横条；Ctrl+Alt+O 截图识别；右键托盘图标可以打开设置。",
-                        );
+                        /* v3.0.1：**改用应用内提示，不再走托盘气泡**。
+                         *
+                         * 托盘气泡（`trayhost::balloon`）有三个问题：① 系统通知可能被
+                         * 用户静音 / 关掉（专注助手、通知设置），第一次运行就什么都看不到；
+                         * ② 收起后找不回来，用户错过了就永远不知道有这些操作；
+                         * ③ 文案原来漏了网格页（Ctrl+Shift+G），而那是"没有主窗口的软件
+                         * 怎么找到自己东西"最直接的一步。
+                         * 应用内提示走我们自己的窗口，一定看得见、也一定能收掉。 */
+                        let text = "Quick Achieve 已在托盘里运行：选中文字会弹出横条 · \
+                                    Ctrl+Shift+G 弹出网格页 · Ctrl+Alt+O 截图识别 · \
+                                    右键托盘图标打开设置";
+                        crate::toast::show(&guide_app, text, 6000);
                         open_settings(None, None);
                     });
                 }

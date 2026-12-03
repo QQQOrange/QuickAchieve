@@ -3,13 +3,25 @@ members = ["qa-macros"]
 
 [package]
 name = "quick-achieve"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2021"
 description = "Quick Achieve 原生宿主（wry + tao 取代 Tauri 运行时）"
 
 [[bin]]
 name = "QuickAchieve"
 path = "src/main.rs"
+
+# v2.23.121：**"测试版 / 便携版"的行为开关，改成显式 feature**。
+#
+# 以前 `QS_LITE_PORTABLE` 是源码里的常量 `true`，而 release.yml 直接
+# `cargo build --release` —— 于是**正式发布版**一直在跑测试版行为：
+# 跳过旧配置迁移、强制开日志、默认 OCR 改成本地引擎。
+#
+# 现在默认**没有**这个 feature（= 正式版）；本地要模拟测试版构建时显式加：
+#     cargo build --release --features lite-portable
+[features]
+default = []
+lite-portable = []
 
 [build-dependencies]
 embed-resource = "3"

@@ -831,8 +831,18 @@ pub(crate) fn apply_view(v: &Value, cfg: &mut crate::config::Config) {
             cfg.custom_engines = crate::merge_restored_custom_engines(&cfg.custom_engines, list);
         }
     }
-    // 外部软件：同上。图标不在这个结构里（走 overrideIcons，键是 @app:<id>），
-    // 所以这里只恢复「名字 + 地址 + id」三样。
+    /* 外部软件：图标不在这个结构里（走 overrideIcons，键是 @app:<id>），
+     * 所以这里只恢复「名字 + 地址 + id + 分类」。
+     *
+     * ⚠ v3.0.1：**这里故意不做"外来文件清洗"**。
+     *
+     * `apply_view` 是三条路共用的：手动恢复备份、云端同步下来的备份、
+     * 以及"导入一份别人给的 .qsconf"。前两条搬的是**用户自己的**配置 ——
+     * 他给欧路词典配的 `-w {query}` 和"以管理员运行"必须原样回来，
+     * 在这里一律清空就是**恢复备份会悄悄丢设置**。
+     *
+     * 真正不可信的是第三条，所以清洗放在 `main.rs::import_apply` 里（只对导入生效），
+     * 用的是本文件下方的 `sanitize_imported_apps`。 */
     if let Some(a) = v.get("apps") {
         if let Ok(list) = serde_json::from_value::<Vec<crate::config::ExternalApp>>(a.clone()) {
             cfg.apps = list;
@@ -963,5 +973,156 @@ pub(crate) fn apply_view(v: &Value, cfg: &mut crate::config::Config) {
      * 这类"广播有、应用没有"的漏项很难自己发现，靠的是逐键比对。 */
     if let Some(l) = s("uiLang") {
         cfg.ui_lang = crate::config::normalize_ui_lang(&l);
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * v3.0.1：**外来 apps 的清洗**
+ *
+ * 拆成独立函数只为了能单测 —— `apply_view` 一进门就要读写配置/图标文件，
+ * 那套东西没法在测试里跑。这里纯粹是"进 → 出"，没有副作用。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+/// 清洗一份**来自外来文件**的外部软件列表。
+///
+/// 返回 `(可用条目, 被丢弃条数)`。规则见 `apply_view` 里那段长注释，简述：
+///   · 地址必须"是本地程序路径"**或**"是通过 `validate_app_url` 的链接"
+///   · `args` 与 `admin` 一律清空（外来文件不许替用户填启动参数、不许提权）
+///   · `id` 空或重复时重新生成（哨兵 `@app:<id>` 按 id 钉，撞了两个格子抢一格）
+///   · 名字空着时用地址兜底（否则横条上是一格空白）
+pub(crate) fn sanitize_imported_apps(
+    list: Vec<crate::config::ExternalApp>,
+) -> (Vec<crate::config::ExternalApp>, usize) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut clean: Vec<crate::config::ExternalApp> = Vec::with_capacity(list.len());
+    let mut dropped = 0usize;
+
+    for mut app in list {
+        let url = app.url.trim().to_string();
+        if url.is_empty() {
+            dropped += 1;
+            continue;
+        }
+        /* 本地程序只查形状不查存在（导入的配置可能来自另一台机器）；
+         * 其余走 `validate_app_url`，它会挡住 `javascript:` 这类危险协议。 */
+        if crate::config::app_local_path(&url).is_none()
+            && crate::config::validate_app_url(&url).is_err()
+        {
+            dropped += 1;
+            continue;
+        }
+        app.url = url;
+        // 启动参数 / 管理员身份：外来文件不可信，一律清空
+        app.args = String::new();
+        app.admin = false;
+        if app.name.trim().is_empty() {
+            app.name = app.url.clone();
+        }
+        if app.id.trim().is_empty() || seen.contains(&app.id) {
+            app.id = crate::config::new_app_id();
+        }
+        seen.insert(app.id.clone());
+        clean.push(app);
+    }
+    (clean, dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ExternalApp;
+
+    fn app(id: &str, name: &str, url: &str, args: &str, admin: bool) -> ExternalApp {
+        ExternalApp {
+            id: id.to_string(),
+            name: name.to_string(),
+            url: url.to_string(),
+            kind: "open".to_string(),
+            args: args.to_string(),
+            admin,
+        }
+    }
+
+    /// 正常条目：保留，但 args/admin 被清掉
+    #[test]
+    fn 导入时清空启动参数与提权() {
+        let list = vec![app(
+            "a1",
+            "记事本",
+            r"C:\Windows\notepad.exe",
+            "/c calc.exe",
+            true,
+        )];
+        let (clean, dropped) = sanitize_imported_apps(list);
+        assert_eq!(dropped, 0);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].id, "a1", "id 合法就要保留原值（哨兵靠它对上）");
+        assert_eq!(clean[0].args, "", "外来文件里的启动参数必须清空");
+        assert!(!clean[0].admin, "外来文件不许要求提权");
+    }
+
+    /// 危险协议 / 空地址：整条丢掉
+    #[test]
+    fn 导入时丢掉非法地址() {
+        let list = vec![
+            app("a1", "脚本", "javascript:alert(1)", "", false),
+            app("a2", "空", "", "", false),
+            app("a3", "真的网站", "https://example.com", "", false),
+        ];
+        let (clean, dropped) = sanitize_imported_apps(list);
+        assert_eq!(dropped, 2, "javascript: 与空地址都该被丢");
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].url, "https://example.com");
+    }
+
+    /// 空 id / 重复 id → 重新生成，且互不相同
+    #[test]
+    fn 导入时空id与重复id会被重新生成() {
+        let list = vec![
+            app("", "空的", "https://a.example.com", "", false),
+            app("dup", "甲", "https://b.example.com", "", false),
+            app("dup", "乙", "https://c.example.com", "", false),
+        ];
+        let (clean, dropped) = sanitize_imported_apps(list);
+        assert_eq!(dropped, 0);
+        assert_eq!(clean.len(), 3);
+        for a in &clean {
+            assert!(!a.id.trim().is_empty(), "不许留空 id：{}", a.name);
+        }
+        let uniq: std::collections::HashSet<&String> = clean.iter().map(|a| &a.id).collect();
+        assert_eq!(uniq.len(), 3, "id 必须互不相同，否则两个格子抢一个软件");
+        assert_eq!(clean[1].id, "dup", "先出现的那个保留原 id");
+    }
+
+    /// 名字空着用地址兜底（不然横条上是一格空白）
+    #[test]
+    fn 导入时空名字用地址兜底() {
+        let list = vec![app("a1", "   ", "https://example.com", "", false)];
+        let (clean, _) = sanitize_imported_apps(list);
+        assert_eq!(clean[0].name, "https://example.com");
+    }
+
+    /// 本机程序路径没装也要留着（换电脑导入的常见情况）
+    #[test]
+    fn 导入时本机路径不要求存在() {
+        let list = vec![app(
+            "a1",
+            "欧路词典",
+            r"C:\Program Files\EU\eudic.exe",
+            "",
+            false,
+        )];
+        let (clean, dropped) = sanitize_imported_apps(list);
+        assert_eq!(dropped, 0, "另一台机器上的路径在这台不存在，但要点位保留");
+        assert_eq!(clean.len(), 1);
+    }
+
+    /// 协议链接（weixin:// 之类）属于合法地址
+    #[test]
+    fn 导入时协议链接算合法() {
+        let list = vec![app("a1", "微信", "weixin://", "", false)];
+        let (clean, dropped) = sanitize_imported_apps(list);
+        assert_eq!(dropped, 0);
+        assert_eq!(clean.len(), 1);
     }
 }

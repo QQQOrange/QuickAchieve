@@ -255,6 +255,25 @@ static SESSIONS: std::sync::OnceLock<std::sync::Mutex<Vec<CachedSession>>> =
 /// 最多同时驻留几个会话。
 const MAX_CACHED_SESSIONS: usize = 2;
 
+/// 释放所有常驻会话（图标编辑器关闭时调用）。
+///
+/// `SESSIONS` 是进程级的，原本只在「新模型进来 + 超过上限」时 FIFO 淘汰 ——
+/// 用户换着试两个大模型后，进程会一直背着 ~400MB，窗口关掉也不还。
+/// 这里清空缓存；**正在推理的那次不受影响**：调用方持有 `Arc` 克隆，
+/// 真正的 `Session` 要等最后一个引用释放才 drop。
+pub fn release_all() -> usize {
+    let Some(cache) = SESSIONS.get() else {
+        return 0;
+    };
+    let mut g = match cache.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let n = g.len();
+    g.clear();
+    n
+}
+
 fn session_for(
     spec: &'static aimodels::ModelSpec,
 ) -> Result<std::sync::Arc<std::sync::Mutex<ort::session::Session>>, String> {

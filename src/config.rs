@@ -2155,9 +2155,15 @@ pub ocr_lang: String,
 /// 的（0.005 元/次）。绝大多数用户没开通付费，默认给高精度等于一用就报错。
 /// 勾了之后若高精度没权限，代码会自动降级回标准版，只是会提示一句。
 pub ocr_accurate: bool,
-    /// OCR 用哪个引擎：`baidu`（百度云，需要 API Key）或 `windows`
-    /// （Windows 11/10 内置 OCR，离线、免费、更快）。默认百度 ——
-    /// 因为没装语言包时本地识别会失败，百度是更稳的默认。
+    /// OCR 用哪个引擎：`windows`（Win10/11 内置 OCR，离线、免费、更快）或
+    /// `baidu`（百度云，需要 API Key，按量计费）等十几家。
+    ///
+    /// **默认 `windows`**（v3.0.1 起）。反过来"百度更稳"的理由是"没装语言包时
+    /// 本地会失败"——但新装用户**根本没有百度 Key**，默认给一家要密钥的引擎就是
+    /// "第一次点 OCR 必然失败"，配了之后还会悄悄烧额度。没语言包那条路由
+    /// `ocr::ocr_dep_check()` 负责：它会明确告诉用户去装什么（每次会话最多提示
+    /// 一次、并打开对应的系统设置页），比"静默失败 + 计费"更可解释。
+    /// 想要在线引擎的人在设置里切一下就行，老配置里已有的值不受影响。
     pub ocr_engine: String,
     /// 双引擎并行识别（**r47 起废弃**，只留着读老配置做一次性迁移）。
     ///
@@ -2676,14 +2682,21 @@ impl Default for Config {
             ocr_secret: String::new(),
             ocr_lang: "CHN_ENG".to_string(),
             ocr_accurate: false,
-            // 便携测试版默认用本地引擎：免费、即时、不需要 Key。
-            // 原版默认是 baidu（在线、按量计费），新装用户一上手就会消耗额度 ——
-            // 测试版不背这个账。
-            ocr_engine: if crate::QS_LITE_PORTABLE {
-                "windows".to_string()
-            } else {
-                "baidu".to_string()
-            },
+            /* v3.0.1：默认引擎固定 **`windows`（本地离线）**，不再按构建二选一。
+             *
+             * 原来的写法是「跟构建开关走」：测试版给 `windows`、正式版给 `baidu` ——
+             * 也就是说**对外发布的版本**默认走百度（在线、按量计费）。三个理由改掉：
+             *   ① 新装用户**没有百度 Key**，默认选一家没配密钥的引擎，第一次点 OCR
+             *      就是一个失败提示 —— 而"能不能用"是这类工具的第一印象；
+             *   ② 就算他后来配了 Key，默认值已经在**悄悄消耗额度**（按量计费，
+             *      README 里"避免误耗额度"这句承诺也就假了）；
+             *   ③ Win10/11 自带 Windows OCR，离线、免费、最快，README 的功能表
+             *      和 `ocr_engines::ENGINES`（`windows` 就是第 0 条）本来都把它放首位。
+             *
+             * 老用户不受影响：`Config` 是 `#[serde(default)]`，只有**缺这个键**的
+             * 配置才会落到这里的初值；文件里存了 `ocr_engine` 就以文件为准。
+             * `sanitize` 也不会覆盖一个能在 `ENGINES` 里找到的 id。 */
+            ocr_engine: "windows".to_string(),
             ocr_parallel: false,
             ocr_multi: Vec::new(),
             ocr_stay_default: true,
@@ -3197,6 +3210,41 @@ pub fn data_dir() -> PathBuf {
 /// 临时 WebView2 目录的名字前缀（`%TEMP%\QuickAchieve-WebView2-<pid>`）。
 const WEBVIEW_TMP_PREFIX: &str = "QuickAchieve-WebView2-";
 
+/// 判断 `p` 是不是我们自己建的临时 WebView2 缓存目录。
+///
+/// # 为什么需要这个函数（v3.0.1）
+///
+/// `--clean-webview <dir>` 分支会**递归删目录**（`remove_dir_all`），而 `<dir>`
+/// 来自命令行 —— 也就是说"传什么删什么"。这个助手进程是我们自己拉起来的，
+/// 但命令行参数不是可信边界：快捷方式被改一下、或者别有用心的程序按这个名字
+/// 起一个进程，就能拿它当"任意目录删除器"用。
+///
+/// 所以删之前必须先证明"这确实是我们建的临时缓存目录"，判据两条缺一不可：
+///   ① **父目录**是 `%TEMP%`（canonicalize 后比，防 `..\` 与符号链接穿越）
+///   ② 目录名以 `WEBVIEW_TMP_PREFIX` 开头
+///
+/// 同一个判据也被 `sweep_stale_webview_dirs` 用 —— 两处共用一个函数，
+/// 免得将来改前缀/改位置时只改了一边（判据漂移 = 一边能删一边不能删）。
+pub(crate) fn is_webview_tmp_dir(p: &std::path::Path) -> bool {
+    // canonicalize 会解析 `..` 和符号链接；路径不存在时直接判假（没什么可删的）
+    let Ok(real) = p.canonicalize() else {
+        return false;
+    };
+    let Ok(temp) = std::env::temp_dir().canonicalize() else {
+        return false;
+    };
+    // 父目录必须**正好**是 %TEMP%：`%TEMP%\QuickAchieve-WebView2-1\..\..\Windows`
+    // 这类穿越在 canonicalize 之后父目录就不再是 %TEMP% 了
+    if real.parent() != Some(temp.as_path()) {
+        return false;
+    }
+    let Some(name) = real.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    // 前缀之后必须还有内容（`QuickAchieve-WebView2-` 本身不是合法目录名）
+    name.starts_with(WEBVIEW_TMP_PREFIX) && name.len() > WEBVIEW_TMP_PREFIX.len()
+}
+
 /// 本次运行用的临时缓存目录（`persist` / 自定义模式下为 `None`）。
 static EPHEMERAL_WEBVIEW: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
@@ -3323,7 +3371,12 @@ fn sweep_stale_webview_dirs() {
         let Some(n) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if n == mine || !n.starts_with(WEBVIEW_TMP_PREFIX) || !p.is_dir() {
+        // 判据统一走 `is_webview_tmp_dir`（和 `--clean-webview` 那条路同一个），
+        // 这里只额外排除"本次自己正在用的"目录
+        if n == mine || !is_webview_tmp_dir(&p) {
+            continue;
+        }
+        if !p.is_dir() {
             continue;
         }
         if std::fs::remove_dir_all(&p).is_ok() {
@@ -6036,6 +6089,80 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /* ── v3.0.1：`--clean-webview` 的删除边界 ─────────────────────────
+     *
+     * `--clean-webview <dir>` 会递归删目录，所以判据必须"只认真实存在的、
+     * 父目录为 %TEMP% 且名字带前缀的目录"。下面几条覆盖四类输入。 */
+
+    /// 自己按前缀建的真目录 → 真
+    #[test]
+    fn is_webview_tmp_dir_accepts_own_dir() {
+        let p = std::env::temp_dir().join(format!("{WEBVIEW_TMP_PREFIX}test-accept"));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("建测试目录");
+        assert!(is_webview_tmp_dir(&p), "%TEMP% 下的前缀目录应当被认作可删");
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    /// `C:\Windows` 这种系统目录 → 假（父目录不是 %TEMP%）
+    #[test]
+    fn is_webview_tmp_dir_rejects_system_dir() {
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let p = std::path::PathBuf::from(windir);
+        assert!(!is_webview_tmp_dir(&p), "系统目录绝不能判真");
+    }
+
+    /// `%TEMP%` 下但不带前缀的目录 → 假（别的程序的临时文件不能碰）
+    #[test]
+    fn is_webview_tmp_dir_rejects_other_temp_dir() {
+        let p = std::env::temp_dir().join("QuickAchieve-not-ours");
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("建测试目录");
+        assert!(!is_webview_tmp_dir(&p), "没有前缀的目录不能删");
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    /// 用 `..` 从前缀目录"逃"到 %TEMP% 的父目录 → 假（canonicalize 后父目录变了）
+    #[test]
+    fn is_webview_tmp_dir_rejects_dotdot_escape() {
+        let own = std::env::temp_dir().join(format!("{WEBVIEW_TMP_PREFIX}test-escape"));
+        std::fs::create_dir_all(&own).expect("建测试目录");
+        // `%TEMP%\QuickAchieve-WebView2-test-escape\..` → 规范化后就是 %TEMP% 本身
+        let escape = own.join("..");
+        assert!(
+            !is_webview_tmp_dir(&escape),
+            "`..` 穿越退到 %TEMP% 之后不应再被判真"
+        );
+        // 更狠一层：退到 %TEMP% 的父目录（名字里通常没前缀，父目录也不是 %TEMP%）
+        let escape2 = own.join("..").join("..");
+        assert!(!is_webview_tmp_dir(&escape2), "再退一层也不能判真");
+        let _ = std::fs::remove_dir_all(&own);
+    }
+
+    /* ── v3.0.1：全新配置的默认 OCR 引擎 ───────────────────────────────
+     *
+     * 钉住"默认走本地"这件事：新装用户没有在线 Key，默认给一家要密钥的引擎
+     * 就是"第一次点 OCR 必然失败"，而且配了之后会按量计费。 */
+
+    #[test]
+    fn default_ocr_engine_is_local_windows() {
+        let c = Config::default();
+        assert_eq!(
+            c.ocr_engine, "windows",
+            "全新配置必须默认走本地离线引擎（在线引擎要 Key、按量计费）"
+        );
+        assert!(
+            crate::ocr_engines::find(&c.ocr_engine).is_some(),
+            "默认引擎必须在注册表里，否则界面上一格都对不上"
+        );
+        // sanitize 不许把它换掉（它能换的前提是 id 在注册表里找不到）
+        assert_eq!(
+            sanitize(Config::default()).ocr_engine,
+            "windows",
+            "sanitize 不该动一个合法的默认引擎"
+        );
+    }
 
     /* ── v2.23.129：内置软件引擎（欧路词典） ───────────────────────── */
 

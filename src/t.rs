@@ -2208,6 +2208,13 @@ impl Builder {
         trace("run: enter");
         let mut map: HashMap<&'static str, (Invoker, bool)> = HashMap::new();
         for (k, v, is_async) in self.cmds {
+            /* v3.0.1：重名是**编译得过的** —— 宏给每个函数生成独立的注册项，
+             * 但 `HashMap::insert` 会静默让后一个覆盖前一个，于是前端
+             * `invoke("xxx")` 调到哪个函数全看列表顺序。启动即断言。 */
+            assert!(
+                !map.contains_key(k),
+                "命令重名：{k}（generate_handler! 里出现了两次）"
+            );
             map.insert(k, (v, is_async));
         }
         let _ = CMDS.set(map);

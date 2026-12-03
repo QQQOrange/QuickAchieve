@@ -2159,10 +2159,11 @@ async function testBar() {
     env.pushConfig(baseConf({}));
     await flush();
 
-    // ---- 背景色：磨砂关着时也必须是**实色**（用户报的「莫名透明」回归） ----
+    // ---- 背景色：亚克力下也必须是**合法 rgba 且 tint 浓度固定** ----
     // ⚠ 液态玻璃已整套删除（#27）；#148 起底色归 CSS 两套配色，syncBarBg 恒写
-    //   fill 且 alpha = 底色自身的 alpha（hex 恒 1）。磨砂不再掺和透明度 ——
-    //   "不透明度滑块是唯一的透明度控制"这条口径无条件成立。
+    //   fill。v3.0 起横条背景交给系统薄亚克力（DWM 出模糊），JS 只写一层薄 tint：
+    //   alpha = 底色自身 alpha × 0.55（CSS 两套都是 hex，自身 alpha 恒 1，所以恒 0.55）。
+    //   「横条不透明度」那颗滑块管的是 --qs-alpha（整个 .bar 的 opacity），照旧有效。
     env.pushConfig(baseConf({ barBlur: 0 }));
     await flush();
     let fill0 = $('stage').style.getPropertyValue('--qs-bg-fill');
@@ -2171,13 +2172,14 @@ async function testBar() {
     let m0 = fill0.match(/^rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)$/);
     ok('【透明 bug】磨砂关着时 fill 是合法 rgba', !!m0, fill0);
     if (m0) {
-        eq('【透明 bug】磨砂关着时背景 alpha=1（实色，不透明）', Number(m0[4]), 1);
+        eq('【透明 bug】亚克力 tint alpha=0.55（0.55 是 DWM 材质能透出的下限起点）',
+            Number(m0[4]), 0.55);
     }
 
     // 开磨砂 + 推一个明暗主题 → --qs-bg-fill 应该是由 CSS 那套配色算出的
     // **合法 rgba**。#148 移除自动取色后底色只由 .stage / .qs-dark 两套给，
     // 这里同时验两套：dark=true 走深色那套（#1E1F24）。
-    // ⚠ 口径：不透明度滑块是唯一的透明度控制，alpha 原样。
+    // ⚠ 口径（v3.0 亚克力）：tint alpha 恒 = 0.55，不再是 1.000。
     env.listeners.get('qs://theme')({ payload: { dark: true } });
     env.pushConfig(baseConf({ barBlur: 20 }));
     await flush();
@@ -2193,11 +2195,12 @@ async function testBar() {
         // 深色那套 --qs-bg: #1E1F24 → rgb(30, 31, 36)
         eq('【主题】深色配色的 --qs-bg-fill 来自 CSS 的 #1E1F24',
             [m[1], m[2], m[3]], ['30', '31', '36']);
-        // 用户明确要求：**不透明度是唯一的透明控制，磨砂不许再掺和**。
-        // 旧行为（磨砂把背景额外压透明，alpha=100 也透底）已按用户要求移除，
-        // 这里断言"磨砂开着时背景 alpha 原样保留 = 1.0"。
-        eq('【透明 bug】磨砂不压低背景 alpha（唯一透明度控制=alpha 滑块）',
-            Number(m[4]), 1);
+        /* v3.0 亚克力的新口径，**不是回归**：
+         *   底色本身是 hex（自身 alpha 恒 1），但交给 DWM 之后必须留一层薄 tint，
+         *   0.55 就是那个系数（再高压住系统模糊、再低浅色壁纸上图标看不清）。
+         *   旧断言"alpha 原样 = 1.0"对应的是"没有亚克力、实色底板"那套实现，已随 v3.0 下线。 */
+        eq('【透明 bug】亚克力 tint alpha=0.55（0.55 是 DWM 材质可透出的下限起点）',
+            Number(m[4]), 0.55);
     }
     // 回到浅色：dark=false → 摘掉 qs-dark → fill 来自浅色那套 #FFFFFF。
     // 顺带验内联覆盖被清干净（旧实现靠"写之前先 removeProperty"防自骗）。

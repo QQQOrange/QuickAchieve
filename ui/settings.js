@@ -3249,7 +3249,7 @@ const SWITCHES = [
     ['s-ocrCleanUnwrap', 'ocrCleanUnwrap'],
     ['s-webdavOnStart', 'webdavOnStart'],
     ['s-webdavOnExit', 'webdavOnExit'],
-    // 液态玻璃一组：实时折射（总开关已被「横条样式」三分段取代）
+    // 液态玻璃一组：实时折射（总开关已被「横条样式」三分段取代）
     /* r80：AI 抠图总开关（图标编辑器功能的开关）。
      *
      * ⚠ 它**必须**在这张表里，不能自己手写 change 监听 ——
@@ -4119,7 +4119,24 @@ if ($('btnDiag')) {
     });
 }
 $('btnImport').addEventListener('click', () => invoke('import_config'));
+/* v3.0.1：**这是唯一一个一键毁掉用户数据的按钮**，必须先问一次。
+ *
+ * 后端已经做到"重置设置、不销毁凭据和素材"（留 before-restore 快照、
+ * 保留备份密码与启动密码、不删图标文件），但**收藏夹内容 / 网格页 /
+ * 自定义引擎 / 本机保存的密钥**确实是会没的 —— 用户点之前得知道。
+ * 取消就什么都不做（连 invoke 都不发，后端也就不会留一份没用的快照）。 */
 $('btnReset').addEventListener('click', async () => {
+    const ok = window.confirm(
+        '确定「恢复全部默认设置」吗？\n\n' +
+        '以下内容会被清空：\n' +
+        '  · 收藏夹内容（收藏的链接/图片条目与分组）\n' +
+        '  · 网格页布局与「按应用配置」的覆盖项\n' +
+        '  · 自定义搜索引擎 / 快捷键引擎\n' +
+        '  · 本机保存的密钥（GitHub 令牌、网盘账号密码等）\n\n' +
+        '会保留：备份密码、启动密码（这两个不属于"设置"）。\n' +
+        '重置前会自动留一份恢复前快照，点错了可以在「备份」里还原。'
+    );
+    if (!ok) return;
     await invoke('reset_all');
     toast('已恢复默认');
 });

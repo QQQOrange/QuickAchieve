@@ -303,10 +303,60 @@ pub fn runtime_path() -> PathBuf {
     models_dir().join("onnxruntime.dll")
 }
 
-/// 运行时是否已经就位（文件在且大小合理）。
+/// 判一份**已经落盘**的 dll 是不是我们要的那一份：大小 + SHA256 两道。
 ///
-/// 不校验 SHA256 的理由同 `is_ready`：读 11.8MB 每次都算太浪费，
-/// 大小对不上一定是坏的；下完那次校验已经兜住了完整性。
+/// 抽出来只为了能单测（`runtime_path()` 是固定位置，测试没法把它指到临时文件）。
+/// 没有缓存、不读配置、纯粹"看这一个文件"。
+fn dll_is_ours(p: &std::path::Path) -> bool {
+    match std::fs::metadata(p) {
+        // 大小是**快速预筛**：先花一次 metadata 就能否掉残文件/错误页
+        Ok(m) if m.len() == RUNTIME_DLL_BYTES => {}
+        Ok(_) => return false,
+        Err(_) => return false,
+    }
+    match sha256_hex_file(p) {
+        Ok(h) if h.eq_ignore_ascii_case(RUNTIME_DLL_SHA256) => true,
+        Ok(h) => {
+            crate::win::log(&format!(
+                "aimodels: 运行库哈希不符（期望 {}，实际 {h}），不当作就位",
+                &RUNTIME_DLL_SHA256[..8]
+            ));
+            false
+        }
+        Err(e) => {
+            crate::win::log(&format!("aimodels: 运行库算不出哈希（{e}），不当作就位"));
+            false
+        }
+    }
+}
+
+/// `runtime_ready()` 的结论缓存：`((大小, 修改时间), 是否可用)`。
+///
+/// 为什么要有它：`runtime_ready()` 会被界面状态查询、下载入口、每次推理前的
+/// 检查反复调用，而算一次 SHA256 要顺序读 11.84MB（实测量级几十毫秒）。
+/// "还是不是同一份文件"用 `(len, mtime)` 判就够了 —— 文件被替换（换版本、
+/// 手工塞一份假的、解压一半被覆盖）时 mtime 必变，那时才需要重新算哈希。
+/// 缓存里 `false` 也存：坏文件不会每次调用都重算一遍哈希、刷屏日志。
+/// 一份 dll 的"身份"：大小 + 修改时间。两者都没变就认为是同一份文件。
+type HashStamp = (u64, Option<std::time::SystemTime>);
+
+/// 缓存内容：`(上次算的哪个文件, 结论)`。`None` = 还没算过。
+type HashCache = Option<(HashStamp, bool)>;
+
+static RUNTIME_HASH_CACHE: std::sync::Mutex<HashCache> = std::sync::Mutex::new(None);
+
+/// 运行时是否已经就位（文件在、大小对、**内容也是我们那一份**）。
+///
+/// # 为什么大小不够（v3.0.1）
+///
+/// 原来这里只比 `m.len() == RUNTIME_DLL_BYTES`。可"就位"是**加载的前置条件**：
+/// 磁盘上被人摆一份同体积的 dll（或者别的版本恰好同样字节数），
+/// `runtime_ready()` 判真 → `aimatte` 那边直接把 `ORT_DYLIB_PATH` 指过去加载 →
+/// 下载侧刚加的那道 SHA256 就被整体绕过了。
+/// 而 dll 是要被装进进程执行的原生代码，"体积对"完全不能当"内容对"用。
+///
+/// 代价控制：哈希结论按 `(大小, mtime)` 缓存（见 `RUNTIME_HASH_CACHE`），
+/// 同一份文件只算一次；文件一换 mtime 就变，缓存自动失效。
 pub fn runtime_ready() -> bool {
     /* ⚠ 必须和实际下载到的字节数**精确**比（`RUNTIME_DLL_BYTES` 就在本文件里）。
      *
@@ -314,10 +364,29 @@ pub fn runtime_ready() -> bool {
      * "就绪"，于是 `runtime=true` 但 ort 加载时 panic（被 catch_unwind 吞成
      * "缺少运行时"），用户看到的是"明明下载好了却说没有"，而且反复重下也没用
      * （文件已经"就绪"了，下载入口直接跳过）。 */
-    match std::fs::metadata(runtime_path()) {
-        Ok(m) => m.len() == RUNTIME_DLL_BYTES,
-        Err(_) => false,
+    let p = runtime_path();
+    let m = match std::fs::metadata(&p) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if m.len() != RUNTIME_DLL_BYTES {
+        return false;
     }
+    /* 大小对上了 → 再看内容。先查缓存：`(len, mtime)` 都没变就直接用上次结论。
+     * 锁中毒（别的线程算哈希时 panic）不特殊处理：不缓存，照常算一遍最稳。 */
+    let stamp: HashStamp = (m.len(), m.modified().ok());
+    if let Ok(g) = RUNTIME_HASH_CACHE.lock() {
+        if let Some((cached, ok)) = *g {
+            if cached == stamp {
+                return ok;
+            }
+        }
+    }
+    let ok = dll_is_ours(&p);
+    if let Ok(mut g) = RUNTIME_HASH_CACHE.lock() {
+        *g = Some((stamp, ok));
+    }
+    ok
 }
 
 /// 模型文件路径（`<模型目录>/<id>.onnx`）。
@@ -710,10 +779,50 @@ pub const RUNTIME_DLL_URLS: &[&str] = &[
     "https://github.com/QQQOrange/QuickAchieve/releases/download/v1.1.1/onnxruntime.dll",
 ];
 
-/// 运行时 dll 的期望大小（校验用：下少了/下成错误页会被拒）。
+/// 运行时 dll 的期望大小（**快速预筛**；真正判据是 SHA256）。
 ///
 /// 12,418,080 字节 = 上传到 release 的那个 dll 的实测大小。
+///
+/// 只比大小挡得住"下成 HTML 错误页 / 下了一半"，挡不住"内容被换了但大小一样"。
+/// 而已知明文哈希的校验成本几乎为零（这个 dll 落盘一次读一遍 11.84MB，几十毫秒），
+/// 所以大小只当预筛用，判据看 `RUNTIME_DLL_SHA256`。
 pub const RUNTIME_DLL_BYTES: u64 = 12_418_080;
+
+/// 运行时 dll 的 SHA256（大写十六进制）—— **这才是真正的判据**。
+///
+/// # 为什么必须钉哈希（v3.0.1）
+///
+/// 下载源走的是 `gh-proxy.com` / `ghfast.top` 这类**第三方反向代理**：
+/// 它们不是我们的资产、也不在我们的信任边界内，理论上完全可以给一份"大小一样、
+/// 内容被改过"的 dll。而 dll 是要被加载进进程执行的原生代码 —— 这一层不校验，
+/// 前面的 TLS 就等于白搭（TLS 只保护"到代理"这一段）。
+///
+/// 值来自本地真实文件 `抠图模型\onnxruntime.dll`（12,418,080 字节，
+/// ONNX Runtime 1.22.0 官方 win-x64 包）。
+pub const RUNTIME_DLL_SHA256: &str =
+    "579B636403983254346A5C1D80BD28F1519CD1E284CD204F8D4FF41F8D711559";
+
+/// 算一个已落盘文件的 SHA256（**大写**十六进制）。
+///
+/// 隔壁 `download` 是"边下边算"，而这里要校验的是"已经写在盘上的文件"
+/// （直下的 `.part`、zip 里解出来的 dll），只能读完再算。11.84MB × 一次
+/// 顺序读，代价可以忽略。用 `sha2` 是项目已有依赖，不另引。
+fn sha256_hex_file(p: &std::path::Path) -> Result<String, String> {
+    use sha2::Digest;
+    let mut f = std::fs::File::open(p).map_err(|e| format!("读 {} 失败：{e}", p.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf)
+            .map_err(|e| format!("读 {} 失败：{e}", p.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    // `{:x}` 是小写，钉的值按惯例写大写 —— 统一成大写再比，省得两边不一致
+    Ok(format!("{:x}", hasher.finalize()).to_ascii_uppercase())
+}
 
 /// **运行时文件的下载源**（ONNX Runtime 1.22.0 官方 win-x64 包里的 dll）—— **兜底路径**。
 ///
@@ -741,9 +850,11 @@ pub const RUNTIME_ZIP_BYTES: u64 = 72_368_545;   // 官方 Content-Length 实测
 ///   · **没有解压**：少一个失败点（实测"找不到 EOCD"就是解压那步报的）
 ///   · **没有中间文件**：不会再留 `onnxruntime.zip` 残骸
 ///
-/// 校验方式：下完比**大小**（`RUNTIME_DLL_BYTES`）。为什么不比 SHA256：
-/// 这个 dll 是我们自己 release 的资产、传输链是 TLS，大小对不上（下成错误页 /
-/// 下了一半）是**唯一现实的风险**，而 SHA256 要多读一遍 11.84MB。
+/// 校验方式：先比**大小**（`RUNTIME_DLL_BYTES`，快速预筛"下成错误页/下了一半"），
+/// 再比 **SHA256**（`RUNTIME_DLL_SHA256`，真判据）。
+///
+/// 为什么不只比大小：下载源是第三方反向代理（gh-proxy / ghfast），不在信任边界内，
+/// "大小一样但内容被换"是它唯一能做的事情（见 `RUNTIME_DLL_SHA256` 的注释）。
 fn download_dll_direct(progress: &mut dyn FnMut(&str, u64, u64)) -> Result<PathBuf, String> {
     use std::io::Read;
 
@@ -826,6 +937,28 @@ fn download_dll_direct(progress: &mut dyn FnMut(&str, u64, u64)) -> Result<PathB
             ));
             let _ = std::fs::remove_file(&tmp);
             continue;
+        }
+        /* v3.0.1：大小对了也**不算完** —— 源是第三方代理，必须比哈希。
+         * 不符就删掉临时文件换下一个源，绝不把一份来路不明 dll 落盘/加载。 */
+        match sha256_hex_file(&tmp) {
+            Ok(actual) => {
+                if !actual.eq_ignore_ascii_case(RUNTIME_DLL_SHA256) {
+                    crate::win::log(&format!(
+                        "download_dll_direct: {host} 哈希不符（期望 {}，实际 {actual}），已丢弃",
+                        &RUNTIME_DLL_SHA256[..8]
+                    ));
+                    failures.push(format!(
+                        "{host}: 下载到的运行库校验失败，已拒绝使用（哈希不符）"
+                    ));
+                    let _ = std::fs::remove_file(&tmp);
+                    continue;
+                }
+            }
+            Err(e) => {
+                failures.push(format!("{host}: 校验失败 {e}"));
+                let _ = std::fs::remove_file(&tmp);
+                continue;
+            }
         }
         progress("runtime", done, done);
         let _ = std::fs::remove_file(&dst);
@@ -942,12 +1075,41 @@ pub fn download_runtime(progress: &mut dyn FnMut(&str, u64, u64)) -> Result<Path
         match extract_runtime_from_zip(&zip_path, &runtime_path()) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&zip_path);
+                /* v3.0.1：**解出来的 dll 也要比哈希**。
+                 *
+                 * zip 走的同样是第三方代理（gh-proxy / ghfast），只比体积挡不住
+                 * "同体积替换"。而且这条链路的 dll 直接就是要加载执行的 ——
+                 * 宁可报错让用户看到"运行库下载失败"，也不能留一份来路不明的
+                 * 原生代码在磁盘上。 */
+                match sha256_hex_file(&runtime_path()) {
+                    Ok(actual) if actual.eq_ignore_ascii_case(RUNTIME_DLL_SHA256) => {}
+                    Ok(actual) => {
+                        let _ = std::fs::remove_file(runtime_path());
+                        crate::win::log(&format!(
+                            "aimodels: {host} 的 zip 解出的运行库哈希不符（期望 {}，实际 {actual}），已丢弃",
+                            &RUNTIME_DLL_SHA256[..8]
+                        ));
+                        failures.push(format!(
+                            "{host}: 下载到的运行库校验失败，已拒绝使用（哈希不符）"
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(runtime_path());
+                        failures.push(format!("{host}: 校验失败 {e}"));
+                        continue;
+                    }
+                }
                 /* v2.23.37：**解出来不算完，还要真能加载**。
                  *
-                 * 这条链路没有（也没法有）zip 的 SHA256 —— 官方 zip 的哈希没钉在代码里。
-                 * 而 `runtime_ready()` 只比体积，于是一个"体积对、内容坏"的 dll
-                 * 会同时满足两者：界面显示"运行库已就位"，真要用 AI 抠图时却加载失败 ——
-                 * 用户只看到"不可用"，也不会想到要重新下。
+                 * 哈希刚比过（见上），但哈希只验得了"内容是不是我们那一份"，
+                 * **验不了"这台机器能不能加载"**（运行时版本 / 依赖 / 系统缺件），
+                 * 所以下载后仍要当场试加载一次：
+                 *   · `runtime_ready()` 算的也是同一份哈希，同样验不了"能加载"；
+                 *     一个"哈希对、这台机器却加载不了"的文件会让界面显示
+                 *     "运行库已就位"，真要用 AI 抠图时才失败 —— 用户只看到"不可用"，
+                 *     也不会想到要重新下；
+                 *   · 将来若为了兼容换运行时版本、哈希跟着改，这一步也仍能兜住"版本不对"。
                  *
                  * 所以这里当场试加载一次（`runtime_available()` 内部有 catch_unwind，
                  * 缺文件 / 版本不对都不会把进程带走）。加载不了就删掉、换下一个源，
@@ -1267,6 +1429,109 @@ pub fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 临时文件的**自动清理**：函数不管怎么结束（包括 `assert!` panic）都会删掉。
+    ///
+    /// 为什么需要它：下面那条用例要写一份 **12,418,080 字节**的假 dll。原来清理是
+    /// 最后一行 `remove_file`，于是断言一失败（正是最需要看现场的时候）那 12MB
+    /// 就永远留在 `%TEMP%` 里；更糟的是它体积和真的运行库**一模一样**，以后排查
+    /// "运行库显示就位却加载不了" 时很容易被它带偏。`Drop` 会在栈展开时执行。
+    struct TempFile(std::path::PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /* ── v3.0.1：运行库哈希钉死 ───────────────────────────────────────
+     *
+     * 这两条只校验"钉子本身的形状"（不联网、不读盘），防的是手滑：
+     * 把哈希写成小写/半截/带空格时，`eq_ignore_ascii_case` 之外的地方一改就崩。 */
+
+    #[test]
+    fn 运行库哈希是形如64位大写的十六进制() {
+        assert_eq!(
+            RUNTIME_DLL_SHA256.len(),
+            64,
+            "SHA256 十六进制串必须是 64 个字符，实际 {} 个：{RUNTIME_DLL_SHA256}",
+            RUNTIME_DLL_SHA256.len()
+        );
+        assert!(
+            RUNTIME_DLL_SHA256.chars().all(|c| c.is_ascii_hexdigit()),
+            "只允许 0-9A-F：{RUNTIME_DLL_SHA256}"
+        );
+        assert_eq!(
+            RUNTIME_DLL_SHA256,
+            RUNTIME_DLL_SHA256.to_ascii_uppercase(),
+            "统一大写，避免与 sha256_hex_file 的返回值比较时大小写不一致"
+        );
+    }
+
+    /// 算出来的哈希必须是**大写**（钉的值是大写，比较才对得上）
+    #[test]
+    fn 文件哈希算出来是大写() {
+        let p = std::env::temp_dir().join(format!(
+            "qs-sha256-test-{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&p, b"quick-achieve").expect("写测试文件");
+        let got = sha256_hex_file(&p).expect("算哈希");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(got, got.to_ascii_uppercase(), "必须是大写十六进制");
+        assert_eq!(got.len(), 64);
+        // 空内容与 "quick-achieve" 的哈希当然不同 —— 顺手确认不是常量返回
+        assert_ne!(got, RUNTIME_DLL_SHA256);
+    }
+
+    /// 文件不存在时返回 Err（不能 panic）
+    #[test]
+    fn 文件哈希_缺文件返回err() {
+        let p = std::env::temp_dir().join("qs-sha256-definitely-missing.tmp");
+        let _ = std::fs::remove_file(&p);
+        assert!(sha256_hex_file(&p).is_err());
+    }
+
+    /* ── v3.0.1：`runtime_ready()` 不能只看大小 ───────────────────────── */
+
+    /// **同体积、不同内容 → 必须判 false**。
+    ///
+    /// 这一条锁的是"绕开下载校验"的口子：把一份 12,418,080 字节的全 0 文件
+    /// 摆到 `runtime_path()`，旧实现（只比 `len`）会判"就位"，于是 `aimatte`
+    /// 直接把 `ORT_DYLIB_PATH` 指过去加载，下载侧那套 SHA256 等于白做。
+    /// dll 是要被装进进程执行的原生代码，"体积对"不能当"内容对"用。
+    #[test]
+    fn 同体积不同内容不算运行库就位() {
+        let p = std::env::temp_dir().join(format!("qs-fake-dll-{}.dll", std::process::id()));
+        // 先登记清理守卫再写文件：下面任何一条断言 panic，12MB 都不会留在 %TEMP%
+        let _cleanup = TempFile(p.clone());
+        let _ = std::fs::remove_file(&p);
+        // 12,418,080 字节全 0：体积和真的 dll 一模一样，内容当然不是
+        std::fs::write(&p, vec![0u8; RUNTIME_DLL_BYTES as usize]).expect("写测试文件");
+        assert_eq!(
+            std::fs::metadata(&p).expect("刚写的文件").len(),
+            RUNTIME_DLL_BYTES,
+            "测试前提：体积必须正好等于真实 dll"
+        );
+        assert!(
+            !dll_is_ours(&p),
+            "同体积但内容不同，绝不能判成我们的运行库（否则等于绕开哈希校验）"
+        );
+    }
+
+    /// 大小不对、或文件根本不在 → 直接 false（连哈希都不该算）
+    #[test]
+    fn 大小不对或缺文件不算运行库就位() {
+        let small = std::env::temp_dir().join(format!("qs-small-dll-{}.dll", std::process::id()));
+        let _cleanup = TempFile(small.clone());
+        let _ = std::fs::remove_file(&small);
+        std::fs::write(&small, b"not a dll").expect("写测试文件");
+        assert!(!dll_is_ours(&small), "体积不对必须先否掉");
+
+        let missing = std::env::temp_dir().join("qs-no-such-dll.dll");
+        let _ = std::fs::remove_file(&missing);
+        assert!(!dll_is_ours(&missing), "文件不在就是没就位");
+    }
 
     #[test]
     fn 清单本身是自洽的() {
