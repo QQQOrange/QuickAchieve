@@ -1794,7 +1794,7 @@ fn wrap_text(
         notify_feature_detail("包裹符号", &format!("包裹符号 · {pair_name}"));
     }
     if applied {
-        restore_clip_after_paste(clip_keep, "wrap");
+        restore_clip_after_paste(clip_keep, &out, "wrap");
     }
     Ok(json!({
         "text": out,
@@ -1860,7 +1860,7 @@ fn text_op(
         }
     }
     if applied {
-        restore_clip_after_paste(clip_keep, "text_op");
+        restore_clip_after_paste(clip_keep, &out, "text_op");
     }
     win::log(&format!(
         "text_op({op}) {name}: {} 字 → {} 字（复制={copied} 回写={applied}）",
@@ -1966,6 +1966,23 @@ fn wrap_paste_into_target(out: &str, prev: &str, fresh: bool) -> Result<(), Stri
         return Err(format!("前台没能切回原窗口（现在 0x{fg_now:x}）"));
     }
 
+    /* ⚠ v3.0.4：粘进去的是**剪贴板里此刻的内容**，不是我们以为的 `out`。
+     *
+     * `clip::set_text(&out)` 到真正按下 Ctrl+V 之间隔着焦点切换（上面那 120ms）
+     * 和上一轮菜单的收尾，剪贴板管理器 / 网盘客户端 / 输入法完全可能在这中间
+     * 把剪贴板换掉。照粘的后果：用户正文被换成一段不相干的内容；
+     * `!fresh`（同一轮菜单里换符号）那条路更糟 —— 先发退格把上一版删掉，
+     * 再粘进一段短文本，用户看到的就是「莫名其妙少了一大截」。
+     *
+     * 所以动手之前复核一次：不是 `out` 就重写；重写不成就**在发退格之前**放弃，
+     * 用户的正文一个字符都不动。 */
+    if !clip::still_holds_text(out) {
+        if !clip::set_text(out) {
+            return Err("剪贴板被别的程序改了，重写也没成功 —— 没有动你的正文".into());
+        }
+        win::log("wrap: 剪贴板在回写前被改过，已重写结果再继续");
+    }
+
     // ③ 同一轮菜单里换符号：先把上一版删掉
     if !fresh {
         /* 上一次粘贴之后先等它"落地"再动手。
@@ -2039,16 +2056,24 @@ fn wrap_paste_into_target(out: &str, prev: &str, fresh: bool) -> Result<(), Stri
 /// 刚改好的正文（比不还原糟得多）。150ms 是实测够 RichEdit / 浏览器把一次粘贴
 /// 走完的时间；放后台线程里等，不占命令栈。
 ///
-/// # 为什么用 `restore_if_unchanged`
+/// # 为什么用内容判据（v3.0.4，从 `restore_if_unchanged` 换过来）
 ///
 /// 这 150ms 里用户完全可能自己又 Ctrl+C 了别的东西。那说明剪贴板已经属于他了，
-/// 我们不该再按自己的快照覆盖（见 `clip::restore_if_unchanged` 的注释）。
-fn restore_clip_after_paste(keep: Option<clip::Snapshot>, tag: &'static str) {
+/// 我们不该再按自己的快照覆盖。
+///
+/// 但**只看序号不够**：`note_our_write()` 记的是"此刻序号"，用户若正好在
+/// `set_text` 前后那一瞬间自己按了 Ctrl+C（很常见：横条弹出来他觉得没复制上，
+/// 又按一次），基准就被他骗过去，还原会把他刚复制的东西覆盖掉 ——
+/// `clip::restore_if_still_holds` 的注释里记着这个用户报过的 bug
+/// （"Ctrl+C 有时候没复制上 / 粘贴出来是旧的"）。
+/// 换成**比内容**：剪贴板里还是我们写进去的那段 `expected` 才还原。
+fn restore_clip_after_paste(keep: Option<clip::Snapshot>, expected: &str, tag: &'static str) {
     let Some(snap) = keep else { return };
+    let expected = expected.to_string();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(150));
-        clip::restore_if_unchanged(&snap);
-        win::log(&format!("{tag}: 回写成功，已把原剪贴板还原回去"));
+        clip::restore_if_still_holds(&snap, Some(&expected));
+        win::log(&format!("{tag}: 回写完成，已按内容判据还原原剪贴板"));
     });
 }
 
@@ -2905,24 +2930,25 @@ fn late_text_patch(before: u32, gen: usize, fg_pid: u32) {
 /// 自检：**复制之后原剪贴板必须还在**（2026-10-30 用户明确要求）。
 ///
 /// 走的是生产路径上同一套函数：`snapshot()` → （模拟复制把剪贴板改掉）→
-/// `note_our_write()` → `restore_if_unchanged()`。区别只是"改剪贴板"这一步
+/// `restore_if_still_holds()`。区别只是"改剪贴板"这一步
 /// 由探针直接写入一个已知串，不需要真的去划词。
 ///
 /// 返回 `RESTORE_OK` 表示还原后文本与备份一致；`RESTORE_FAIL` 表示丢了。
 #[crate::t::command]
 fn __probe_clip_restore() -> String {
-    let Some(mut snap) = clip::snapshot() else {
+    let Some(snap) = clip::snapshot() else {
         return "SNAPSHOT_FAIL（剪贴板打不开）".into();
     };
     let before = snap.text().unwrap_or_default();
     // 模拟「复制把剪贴板改成了选区文字」
     let seq0 = clip::seq();
-    clip::set_text("PROBE-INTERFERENCE-0001");
+    const PROBE: &str = "PROBE-INTERFERENCE-0001";
+    clip::set_text(PROBE);
     std::thread::sleep(Duration::from_millis(80));
     let changed = clip::seq() != seq0;
-    // 生产路径里这一步在「发现自己写进去了」之后调用
-    snap.note_our_write();
-    clip::restore_if_unchanged(&snap);
+    /* v3.0.4：生产路径（回写 / 识图 / 取词）已经全部换成**内容**判据，这条自检
+     * 跟着对齐 —— 否则它验的是一条已经不跑的路径，绿了也说明不了什么。 */
+    clip::restore_if_still_holds(&snap, Some(PROBE));
     std::thread::sleep(Duration::from_millis(80));
     let after = clip::snapshot().map(|s| s.text().unwrap_or_default()).unwrap_or_default();
     let ok = after == before;
@@ -8387,8 +8413,13 @@ fn img_clip_restore(keep: &Option<clip::Snapshot>, pasted: bool, keep_img: bool)
     if let Some(s) = keep.as_ref() {
         // 只有剪贴板还是「我们写进去的那张截图」时才还原；期间用户自己
         // Ctrl+C 了别的东西，就把他的新内容留着（不覆盖）。
-        clip::restore_if_unchanged(s);
-        win::log("img: 已把剪贴板还原成截图前的内容（截图不留在电脑上）");
+        // v3.0.4：序号 + 内容双闸（见 `clip::restore_if_still_holds_image`）——
+        // 序号被用户"骗"过去时，"还有没有图"这一闸能把他新复制的文本识别出来。
+        if clip::restore_if_still_holds_image(s) {
+            win::log("img: 已把剪贴板还原成截图前的内容（截图不留在电脑上）");
+        } else {
+            win::log("img: 剪贴板已经不是我们那张截图（期间有人写过）—— 不还原，不覆盖用户的内容");
+        }
     } else {
         // 没备份成（剪贴板当时被别的进程占着）。这时**不能** clear ——
         // 会把用户的东西一起抹掉。只留一行日志，让人知道这条没兜住。

@@ -285,6 +285,58 @@ pub fn restore_if_still_holds(s: &Snapshot, expected: Option<&str>) {
     restore(s);
 }
 
+/// 剪贴板里现在是不是还放着 `expected` 这段文字（归一化后比较）。
+///
+/// # 给谁用（v3.0.4）
+///
+/// 「往目标软件里回写」那几条链（包裹符号 / 文本处理）**动手之前**的复核。
+/// 粘贴走的是 `send_hotkey("ctrl+v")` —— 粘进去的是**剪贴板里此刻的内容**，
+/// 不是我们以为的那段 `out`。`set_text(&out)` 到真正按下 Ctrl+V 之间隔着焦点
+/// 切换（120ms）和上一轮菜单的收尾，剪贴板管理器 / 网盘客户端 / 输入法完全可能
+/// 在这中间把剪贴板换掉。照粘的后果：用户正文被换成一段不相干的内容；
+/// `!fresh`（同一轮菜单里换符号）那条路更糟 —— 先发退格把上一版删掉，
+/// 再粘进一段短文本，用户看到的就是「莫名其妙少了一大截」。
+pub fn still_holds_text(expected: &str) -> bool {
+    match read_text_any_within(2) {
+        Some(now) => norm_text(&now) == norm_text(expected),
+        None => false,
+    }
+}
+
+/// 识图那条链的还原：**序号 + 内容**双闸（v3.0.4）。
+///
+/// # 为什么不能只看序号
+///
+/// `restore_if_unchanged` 的基准是 `note_our_write()` 记的"此刻序号"，而用户
+/// 可能正好在 `set_image` 前后那一瞬间自己按了 Ctrl+C —— 基准被他"骗"过去之后，
+/// 还原会把**他刚复制的东西**覆盖掉。这正是 `restore_if_still_holds` 注释里
+/// 记的那个用户报过的 bug（"Ctrl+C 有时候没复制上 / 粘贴出来是旧的"）。
+///
+/// # 为什么还要加"还有没有图"这一闸
+///
+/// 序号被骗过去时，剪贴板里放着的其实是用户的新内容。此时若它是文本，
+/// `has_image()` 会是 false —— 立刻识别出"这不是我们那张截图"，于是放手。
+/// （残余窗口：用户恰好复制了**另一张图**。那时序号与内容都像我们的，
+/// 只能靠 `note_our_write` 那一瞬间的时序挡住，概率极低。）
+///
+/// 返回是否真的还原了（调用方据此打日志）。
+pub fn restore_if_still_holds_image(s: &Snapshot) -> bool {
+    let now = seq();
+    if now != s.seq {
+        crate::win::log(&format!(
+            "clip: 备份之后剪贴板被改过（seq {}→{}），跳过还原，保留当前内容",
+            s.seq, now
+        ));
+        return false;
+    }
+    if !has_image() {
+        crate::win::log("clip: 剪贴板里已经没有图了 —— 那不是我们写进去的截图，跳过还原");
+        return false;
+    }
+    restore(s);
+    true
+}
+
 /* ---------------- 延迟还原（v2.23.61，微信专用） ---------------- */
 
 /// 横条收起时才还原的那一份快照。
@@ -335,6 +387,11 @@ pub fn restore_deferred() {
     }
     crate::win::log("clip: 收起时剪贴板一直被占用（6 次重试都打不开）—— 放弃还原");
 }
+/// ⚠ v3.0.4 起**生产路径已经不再用它**：回写与识图都换成了内容判据
+/// （`restore_if_still_holds` / `restore_if_still_holds_image`）。留着是因为
+/// `自己写完剪贴板后要重新对齐基准才还原` 那条用例要拿它当"序号判据"的参照物
+/// —— 那条用例钉住的正是"只靠序号会出什么问题"。
+#[allow(dead_code)]
 pub fn restore_if_unchanged(s: &Snapshot) {
     let now = seq();
     if now != s.seq {
@@ -1069,6 +1126,109 @@ mod tests {
         CLIP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 我们自己最近一次写完剪贴板之后的序号。
+    /// 租约离场时靠它判断"之后有没有别人写过"（有人写过就不还原，保住他的内容）。
+    static LAST_TEST_WRITE_SEQ: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+
+    fn note_test_write() {
+        LAST_TEST_WRITE_SEQ.store(seq(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 借真实剪贴板的测试**必须**用它包一层：进场先把用户此刻的剪贴板整份存下来，
+    /// 离场（正常返回 / 断言失败 panic）原样还回去。
+    ///
+    /// # 为什么必须有（v3.0.4 修的真事故）
+    ///
+    /// 这几条用例动的是**用户真实剪贴板** —— `clipboard_testable()` 只要
+    /// `OpenClipboard` 成功就为真，真机上恒真。v3.0.3 发版那天在真机上跑
+    /// `cargo test`，`识图截图借了剪贴板要还` 把用户刚复制的内容覆盖成了
+    /// `QS-R56-CLIP-PROBE-ORIGINAL`（26 字），用户看到的就是
+    /// 「剪切板被污染 + 按下粘贴却少了一大截文本」；另外两条的"收尾"更糟 ——
+    /// 直接 `EmptyClipboard()` 把用户内容**清空**。
+    ///
+    /// # 离场时的护栏
+    ///
+    /// 测试跑的这几百毫秒里用户完全可能自己又 Ctrl+C 了一次。那种情况**不还原**：
+    /// 还原等于把他刚复制的东西抹掉 —— 正是这个模块一直在防的事。判据是
+    /// "我们最后一次写之后的序号"与"现在的序号"是否一致。
+    ///
+    /// # 想彻底不碰剪贴板
+    ///
+    /// 设 `QS_CLIP_TEST=0` 跳过全部真实剪贴板用例（打印 `[SKIP]`，不静默）。
+    struct ClipboardLease {
+        keep: Option<Snapshot>,
+    }
+
+    impl ClipboardLease {
+        /// 进场。备份不到（剪贴板被别的进程长期占着）就返回 `None` ——
+        /// 这时**不要**跑用例：我们没法保证"用完还回去"。
+        fn acquire() -> Option<Self> {
+            if matches!(std::env::var("QS_CLIP_TEST").as_deref(), Ok("0")) {
+                println!("[SKIP] QS_CLIP_TEST=0 —— 真实剪贴板用例整组跳过（不碰用户剪贴板）");
+                return None;
+            }
+            if !clipboard_testable() {
+                return None;
+            }
+            for attempt in 1..=25 {
+                if let Some(s) = snapshot() {
+                    return Some(Self { keep: Some(s) });
+                }
+                if attempt % 5 == 0 {
+                    eprintln!("[clip 测试] 第 {attempt} 次还备份不了剪贴板，继续等…");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            println!("[SKIP] 约 2.5 秒内始终备份不了剪贴板 —— 没法保证用完还回去，这条用例跳过");
+            None
+        }
+    }
+
+    impl Drop for ClipboardLease {
+        fn drop(&mut self) {
+            let Some(s) = self.keep.take() else {
+                return;
+            };
+            let ours = LAST_TEST_WRITE_SEQ.load(std::sync::atomic::Ordering::SeqCst);
+            if ours != 0 && seq() != ours {
+                eprintln!(
+                    "[clip 测试] 期间有人（用户/别的程序）写过剪贴板 —— 不还原，保住他的新内容"
+                );
+                return;
+            }
+            restore(&s);
+            eprintln!("[clip 测试] 已把用户原本的剪贴板还回去（{} 项格式）", s.items.len());
+        }
+    }
+
+    /// 测试里调还原函数时包一层：它真写了（序号变了）才登记成"我们写的"。
+    /// 没写（跳过了还原）就不登记 —— 否则会把"用户写的"误认成我们的，
+    /// 离场时就可能还原过去覆盖他。
+    fn t_restore_if_still_holds(s: &Snapshot, expected: Option<&str>) {
+        let before = seq();
+        restore_if_still_holds(s, expected);
+        if seq() != before {
+            note_test_write();
+        }
+    }
+
+    fn t_restore_if_unchanged(s: &Snapshot) {
+        let before = seq();
+        restore_if_unchanged(s);
+        if seq() != before {
+            note_test_write();
+        }
+    }
+
+    fn t_restore(s: &Snapshot) {
+        let before = seq();
+        restore(s);
+        if seq() != before {
+            note_test_write();
+        }
+    }
+
     /// 把一段文字放进剪贴板，**失败时给足重试**。
     ///
     /// # 为什么测试要自己包一层（实测：60 遍里第 16 遍偶发失败）
@@ -1091,6 +1251,7 @@ mod tests {
     fn set_text_wait(mark: &str) -> bool {
         for attempt in 1..=25 {
             if set_text(mark) {
+                note_test_write();
                 return true;
             }
             if attempt % 5 == 0 {
@@ -1107,6 +1268,7 @@ mod tests {
     fn set_image_wait(png: &[u8]) -> bool {
         for _ in 0..25 {
             if set_image(png) {
+                note_test_write();
                 return true;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1119,6 +1281,9 @@ mod tests {
     #[test]
     fn direct_content_reads_text_in_one_open() {
         let _g = serial();
+        let Some(_lease) = ClipboardLease::acquire() else {
+            return;
+        };
         let mark = "https://example.com/qa-direct-content";
         assert!(set_text_wait(mark), "本机拿不到剪贴板，无法验证智能直达读取");
         /* v2.23.117：给**外部剪贴板监视器**留余量。
@@ -1228,10 +1393,10 @@ mod tests {
 
     #[test]
     fn 识图截图借了剪贴板要还() {
-        if !clipboard_testable() {
-            return;
-        }
         let _serial = serial();   // 剪贴板是进程级单例，测试必须串行
+        let Some(_lease) = ClipboardLease::acquire() else {
+            return;
+        };
         const MARK: &str = "QS-R56-CLIP-PROBE-ORIGINAL";
         // 1) 摆一个已知内容
         assert!(
@@ -1262,7 +1427,7 @@ mod tests {
         ];
         assert!(set_image_wait(fake_png), "写截图进剪贴板应当成功");
         wait_image("写完之后");
-        restore(&keep);
+        t_restore(&keep);
         // 图没了、原来的文字回来了
         // ⚠ 这两个断言也要容忍"落地/同步那一瞬"：同上，轮一小会儿再断。
         let mut gone = false;
@@ -1342,11 +1507,10 @@ mod tests {
     }
     #[test]
     fn 用户自己复制的新内容不许被还原覆盖() {
-        if !clipboard_testable() {
-            return;
-        }
         let _serial = serial();
-        use windows::Win32::System::DataExchange::EmptyClipboard;
+        let Some(_lease) = ClipboardLease::acquire() else {
+            return;
+        };
         const OLD: &str = "QS-R83-OLD-CONTENT";
         const OURS: &str = "QS-R83-OUR-CAPTURE";
         const THEIRS: &str = "QS-R83-USER-COPY";
@@ -1358,7 +1522,7 @@ mod tests {
 
         /* 回合 ①：剪贴板里是我们取走的那段 → 应当还原成 OLD */
         assert!(set_text_wait(OURS));
-        restore_if_still_holds(&snap, Some(OURS));
+        t_restore_if_still_holds(&snap, Some(OURS));
         assert_eq!(
             read_text_any().as_deref(),
             Some(OLD),
@@ -1370,28 +1534,20 @@ mod tests {
             panic!("测试前置：第二轮拿不到剪贴板");
         };
         assert!(set_text_wait(THEIRS));
-        restore_if_still_holds(&snap2, Some(OURS));
+        t_restore_if_still_holds(&snap2, Some(OURS));
         assert_eq!(
             read_text_any().as_deref(),
             Some(THEIRS),
             "用户自己复制的内容必须原样保留 —— 被旧快照覆盖就是'Ctrl+C 复制不上'"
         );
 
-        // 收尾：别把测试痕迹留在剪贴板里
-        if open_clipboard() {
-            unsafe {
-                let _ = EmptyClipboard();
-                let _ = CloseClipboard();
-            }
-        }
     }
     #[test]
     fn 自己写完剪贴板后要重新对齐基准才还原() {
-        if !clipboard_testable() {
-            return;
-        }
         let _serial = serial();   // 剪贴板是进程级单例，测试必须串行
-        use windows::Win32::System::DataExchange::EmptyClipboard;
+        let Some(_lease) = ClipboardLease::acquire() else {
+            return;
+        };
 
         const MARK: &str = "QS-R82-ALIGN-PROBE";
         let fake_png: &[u8] = &[
@@ -1413,7 +1569,7 @@ mod tests {
         assert!(set_image_wait(fake_png), "写图进剪贴板应当成功");
         wait_image("回合 ① 写完之后");
         // 不对齐基准就直接走"安全还原"：它应当拒绝（因为序号确实变了）
-        restore_if_unchanged(&keep);
+        t_restore_if_unchanged(&keep);
         /* ⚠ 这里断言的是"图**还在**"—— 也就是说它依赖"上一次 has_image 已经
          *   看到图、且刚才那次 restore_if_unchanged 什么也没做"。等一小会儿
          *   再断：万一上一次读赶上落地前的空表，这里会假失败。 */
@@ -1430,7 +1586,7 @@ mod tests {
 
         /* ---- 回合 ②：对齐基准 → 应当真的还原 ---- */
         keep.note_our_write();
-        restore_if_unchanged(&keep);
+        t_restore_if_unchanged(&keep);
         for _ in 0..20 {
             if !has_image() {
                 break;
@@ -1443,14 +1599,6 @@ mod tests {
             Some(MARK),
             "对齐基准之后，用户原本的内容要回来"
         );
-
-        // 收尾：别把测试痕迹留在用户剪贴板里
-        if open_clipboard() {
-            unsafe {
-                let _ = EmptyClipboard();
-                let _ = CloseClipboard();
-            }
-        }
     }
 
     /// 「复制前」快照：只带 CF_UNICODETEXT，文本要能原样读回来。
