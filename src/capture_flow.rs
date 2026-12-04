@@ -131,8 +131,9 @@ pub(crate) fn start_capture(
              * 那他就不要这条了，读完也别再弹（见 DISMISS_EPOCH 的注释）。 */
             let epoch0 = INPUT_EPOCH.load(Ordering::SeqCst);
             /* QS_FORCE_COPY=1：**仅测试用**，走"模拟复制 + 还原"的老通道 ——
-             * 用来把 UIA 通道的结果和老通道并排对比。平时永远走下面那条。 */
-            let out = if std::env::var("QS_FORCE_COPY").map(|v| v == "1").unwrap_or(false) {
+             * 用来把 UIA 通道的结果和老通道并排对比。平时永远走下面那条。
+             * ⚠ v3.0.5：收进 `win::test_escape_flag` 的门 —— **release 构建下失效**。 */
+            let out = if crate::win::test_escape_flag("QS_FORCE_COPY") {
                 win::log("capture: QS_FORCE_COPY=1 —— 走模拟复制的旧通道");
                 capture_selection(target_pid, None).map(|t| (t, "复制"))
             } else {

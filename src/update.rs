@@ -56,6 +56,23 @@ pub const REPO_URL: &str = "https://github.com/QQQOrange/QuickAchieve";
 /// Releases 页（版本说明里告诉用户"模型在哪下"用的地址）。
 pub const RELEASES_URL: &str = "https://github.com/QQQOrange/QuickAchieve/releases";
 
+/// **测试逃生口的唯一入口**（v3.0.5）。
+///
+/// 实现在 `crate::win::test_escape_hatch`（全仓共用同一道门，免得每个模块
+/// 各写一份 `cfg!` 判断将来漏改一处）。这里的文档只说**本文件**那 5 条：
+///
+/// `QS_UPDATE_API` / `QS_UPDATE_WEB` / `QS_GITHUB_ASSET_API` /
+/// `QS_GITHUB_USER_API` / `QS_GITHUB_RATE_API` 能把**更新源 / 下载源 /
+/// 令牌验证源**整条链指到任意地址，而这条链的终点是"替换掉用户机器上的 exe"。
+/// 以前注释写着"仅测试用"却**没有任何闸门**，release 构建照样读。
+///
+/// **release 构建（`debug_assertions` 关）下这 5 个变量全部失效**，代码走
+/// 下面写死的真地址。debug 构建和 `cargo test` 不受影响。
+#[inline]
+pub(crate) fn escape_hatch(name: &str) -> Option<String> {
+    crate::win::test_escape_hatch(name)
+}
+
 /// 备用下载源：`api.github.com` 上的资产入口。
 ///
 /// 用法是 `GET` 这个地址 **并且** 带 `Accept: application/octet-stream`
@@ -67,11 +84,9 @@ pub const RELEASES_URL: &str = "https://github.com/QQQOrange/QuickAchieve/releas
 ///
 /// ⚠ `QS_GITHUB_ASSET_API` 是测试逃生口（和 `QS_UPDATE_API` 同一类）：
 /// 探针的假服务没法提供真资产 id，不给逃生口就会在测试里打真网。
+/// **v3.0.5：已收进 `escape_hatch` 的门 —— release 构建下这个变量失效。**
 fn asset_api(id: u64) -> String {
-    let base = std::env::var("QS_GITHUB_ASSET_API")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let base = escape_hatch("QS_GITHUB_ASSET_API")
         .unwrap_or_else(|| format!("https://api.github.com/repos/{REPO}/releases/assets"));
     format!("{}/{id}", base.trim_end_matches('/'))
 }
@@ -86,21 +101,18 @@ fn asset_api(id: u64) -> String {
 /// 指到一个本地假服务上，从而真正跑通"发现新版 → 下载 → 校验 → 替换"这条链
 /// —— GitHub 上永远不会有"比当前更新的版本"等着我们测那条分支。
 /// 正式启动不带这两个变量，走的就是下面写死的真地址。
+/// **v3.0.5：已收进 `escape_hatch` 的门 —— release 构建下这两个变量失效。**
 fn latest_api() -> String {
-    if let Ok(b) = std::env::var("QS_UPDATE_API") {
-        if !b.trim().is_empty() {
-            return b;
-        }
+    if let Some(b) = escape_hatch("QS_UPDATE_API") {
+        return b;
     }
     format!("https://api.github.com/repos/{REPO}/releases/latest")
 }
 
 /// 「最新版」网页入口（302 那条）。
 fn latest_web() -> String {
-    if let Ok(b) = std::env::var("QS_UPDATE_WEB") {
-        if !b.trim().is_empty() {
-            return b;
-        }
+    if let Some(b) = escape_hatch("QS_UPDATE_WEB") {
+        return b;
     }
     format!("{RELEASES_URL}/latest")
 }
@@ -570,27 +582,20 @@ pub struct TokenCheck {
 ///
 /// `QS_GITHUB_USER_API` 是**仅测试用**的逃生口（和 `QS_UPDATE_API` 同一类）：
 /// 让探针把验证请求也指到本地假服务上，否则"令牌无效"这条分支只能靠手试。
+/// **v3.0.5：已收进 `escape_hatch` 的门 —— release 构建下这个变量失效。**
 fn user_api() -> String {
-    if let Ok(b) = std::env::var("QS_GITHUB_USER_API") {
-        if !b.trim().is_empty() {
-            return b;
-        }
-    }
-    "https://api.github.com/user".to_string()
+    escape_hatch("QS_GITHUB_USER_API").unwrap_or_else(|| "https://api.github.com/user".to_string())
 }
 
 /// `/rate_limit` 的地址（逃生口与上面几个同一个套路）。
+/// **v3.0.5：已收进 `escape_hatch` 的门 —— release 构建下这个变量失效。**
 ///
 /// ⚠ 这个端点和别的**不一样**：GitHub 明文规定查它**不计入**额度。
 /// 所以"打开设置页就显示用了多少次"才可以做成常驻的 ——
 /// 用 `/user` 去数的话，用户每开一次设置页就烧掉一次配额。
 fn rate_api() -> String {
-    if let Ok(b) = std::env::var("QS_GITHUB_RATE_API") {
-        if !b.trim().is_empty() {
-            return b;
-        }
-    }
-    "https://api.github.com/rate_limit".to_string()
+    escape_hatch("QS_GITHUB_RATE_API")
+        .unwrap_or_else(|| "https://api.github.com/rate_limit".to_string())
 }
 
 /// 当前接口额度的快照。给设置页那行「已用 X 次 / 共 Y 次」用。

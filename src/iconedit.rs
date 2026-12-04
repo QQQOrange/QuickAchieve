@@ -88,7 +88,7 @@ pub struct KeepMask {
 fn win_log(msg: &str) {
     // 真机看日志靠 main.rs 那一侧；这里只在带 QS_DEBUG 时打到 stderr，
     // 单测里默认不输出（避免污染测试输出）。
-    if std::env::var("QS_DEBUG").map(|v| v == "1").unwrap_or(false) {
+    if crate::win::test_escape_flag("QS_DEBUG") {
         eprintln!("[iconedit] {msg}");
     }
 

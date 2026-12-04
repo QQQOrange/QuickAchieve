@@ -135,8 +135,11 @@ pub(crate) fn spawn_housekeeping() {
 /// 真机验这条链路不能等三分钟，探针把它设成个位数即可。
 /// 0 = 关掉这个特性（行为与本轮之前完全一致）。
 fn settings_idle_secs() -> u64 {
-    std::env::var("QS_SETTINGS_IDLE_SECS")
-        .ok()
+    /* v3.0.6：改走逃生口门。原来裸读 `std::env::var`，release 下任何人只要能
+     * 注入环境变量就能把设置窗口的空闲销毁阈值改掉 —— 设成 0 等于关掉"设置窗口
+     * 闲置后销毁"，让一个装着明文凭据的窗口长期驻留在内存里。
+     * `test_escape_hatch` 在 release 下恒 `None`，回落到默认阈值。 */
+    crate::win::test_escape_hatch("QS_SETTINGS_IDLE_SECS")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(SETTINGS_IDLE_DESTROY_SECS)
 }

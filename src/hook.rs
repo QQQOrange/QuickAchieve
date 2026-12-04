@@ -3,8 +3,33 @@
 //! 低级钩子的回调跑在装钩子的那个线程里，而且有 LowLevelHooksTimeout 限制
 //! （默认 300ms），所以回调里绝不做重活 —— 只把事件丢进 channel，
 //! 真正的判断和取词交给消费线程。
+//!
+//! # v3.0.5：channel 改成有界 + Move 不再走 channel
+//!
+//! 以前这里是**无界** `mpsc::channel`，而 `WM_MOUSEMOVE` 在左键按着时是
+//! 每秒上千条（1000Hz 高刷鼠标）。消费线程一旦被取词流程（读剪贴板、
+//! 模拟 Ctrl+C、等 OCR）拖住，队列就**无上限地涨**：
+//!
+//! * 内存：每条 `Ev` 24 字节，一秒卡顿就是几十 KB，长时间卡顿能堆到几百 MB；
+//! * 更要命的是钩子回调里的 `tx.send()` 在无界 channel 上是**永不阻塞**的，
+//!   但堆到后面 `send` 本身要抢 `TX` 那把 `Mutex`、还要分配节点 ——
+//!   回调跑在**系统输入的关键路径**上，撞上 300ms 的 `LowLevelHooksTimeout`
+//!   就会被系统**静默摘钩**（用户侧表现："用了一会儿划词就不灵了，重启才好"）。
+//!
+//! 现在两条改动：
+//!
+//! 1. `Down` / `Up` / `RDown` / `KeyDown` / `KeyUp` 走**有界** `SyncSender`
+//!    （`CHANNEL_CAP` = 256），满了就 `try_send` 丢弃并计数（`dropped_events`），
+//!    绝不在钩子里阻塞、也绝不在钩子里写日志（文件 I/O 同样会撞超时）。
+//! 2. `Move` **彻底不进 channel**了 —— 消费线程对它的全部需求就是
+//!    "这次手势里有没有拖出去超过 4px"，于是在钩子里用两个 `AtomicU32`
+//!    `fetch_max` 记最大位移，消费线程在 `Ev::Up` 时 `take_move_max()` 一次取走。
+//!    零 channel 压力、零分配，而且**比原来更可靠**：以前 Move 事件被系统
+//!    合并/丢失时 `dragging` 会恒为 false（r93 修的就是这个），现在最大值
+//!    不会丢。
 
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, SyncSender, TrySendError};
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -148,7 +173,27 @@ fn should_swallow_up(vk: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::HotCombo;
+    use super::*;
+
+    /// 串行保护：下面几条测试都要改写**进程级全局** `TX` / `TX_CRIT` 槽位。
+    ///
+    /// # 为什么必须有这把锁（v3.0.6）
+    ///
+    /// `cargo test` 默认**多线程并行**跑同一个测试二进制里的所有 `#[test]`。
+    /// `channel_满了丢弃并计数` 会把全局 `TX` 临时换成一个容量 2 的测试通道、
+    /// 跑完再置回 `None`；`关键事件走独立通道永不丢弃` 会换 `TX_CRIT`。
+    /// 两条测试并行时就会互相看到对方的槽位（一条在测"满了丢弃"，另一条的
+    /// 事件却被扔进了容量 2 的测试通道里），表现为**随机 flake** —— 而且
+    /// 这种 flake 只在 CI 上偶发、本地永远复现不了，排查成本极高。
+    ///
+    /// 所以所有碰全局槽位的测试都先拿这把锁，串行执行。
+    /// `Mutex` 中毒（某条测试 panic 了）时用 `into_inner` 继续，别让一条
+    /// panic 把后面所有测试全带崩。
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn 串行锁() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// v2.23.6：热键独占的匹配必须**严格全等**。
     ///
@@ -169,6 +214,190 @@ mod tests {
         // 主键不同：不算
         assert!(!g.matches(0x48, true, false, true, false));
     }
+
+    /// v3.0.5：拖动轨迹改成"记最大位移"之后，判据必须与旧代码逐字等价。
+    ///
+    /// 旧代码（消费线程里逐条 Move 比对）：
+    /// `if (x - dx).abs() > 4 || (y - dy).abs() > 4 { dragging = true; }`
+    /// —— 也就是"**任意一帧**离起点超过 4px 就算拖拽"。
+    ///
+    /// 新代码用 `fetch_max` 记最大位移，所以要钉住三件事：
+    ///   ① 拖出去再拖回原点仍然算拖拽（旧代码 Move 版能判 true，
+    ///      若改成"只看最后一帧坐标"就会退化成 false —— 这正是不能那样改的原因）；
+    ///   ② 位移是**绝对值**（往左 / 往上拖和往右 / 往下拖等价）；
+    ///   ③ `take_move_max` 取走后必须清零，否则会污染下一次手势。
+    #[test]
+    fn 最大位移与逐帧判定等价() {
+        note_down(100, 100);
+        // 没动过：不算拖拽
+        assert_eq!(take_move_max(), (0, 0));
+
+        // 拖出去 30px 再拖回原点：旧代码里某一帧已经 > 4 → dragging = true
+        note_down(100, 100);
+        note_move(130, 100);
+        note_move(100, 100);
+        let (dx, dy) = take_move_max();
+        assert!(dx > 4 && dy == 0, "拖出去再拖回来必须仍算拖拽，实际 ({dx},{dy})");
+
+        // 往负方向拖：绝对值
+        note_down(500, 500);
+        note_move(500 - 9, 500 - 3);
+        let (dx, dy) = take_move_max();
+        assert_eq!((dx, dy), (9, 3));
+
+        // 只在 4px 以内抖动：不算拖拽（边界：> 4 才算）
+        note_down(0, 0);
+        note_move(4, 4);
+        note_move(-4, -4);
+        let (dx, dy) = take_move_max();
+        assert!(dx <= 4 && dy <= 4, "4px 以内不该算拖拽，实际 ({dx},{dy})");
+
+        // 取走后清零：下一次手势不会读到上一次的残留
+        assert_eq!(take_move_max(), (0, 0));
+
+        // 新一次按下会清零上一轮残留（钩子里 note_down 在 send(Down) 之前调）
+        note_down(0, 0);
+        note_move(999, 999);
+        note_down(0, 0);
+        assert_eq!(take_move_max(), (0, 0), "note_down 必须清掉上一轮的最大位移");
+    }
+
+    /// v3.0.5：channel 满了必须**丢弃并计数**，绝不能阻塞钩子回调。
+    ///
+    /// 这条守的是"钩子被系统静默摘掉"：低级钩子有 300ms 的
+    /// `LowLevelHooksTimeout`，回调里只要阻塞（`SyncSender::send` 在满队列上
+    /// 就是阻塞的）就会被系统摘钩且不通知我们 —— 用户侧表现是
+    /// "用了一会儿划词就不灵了，重启才好"。
+    #[test]
+    fn channel_满了丢弃并计数() {
+        use std::sync::mpsc::sync_channel;
+        let _串行 = 串行锁();
+        let (tx, _rx) = sync_channel::<Ev>(2);
+        {
+            let mut g = TX.lock().expect("TX 锁不该中毒");
+            *g = Some(tx);
+        }
+        /* ⚠ `TX_CRIT` 必须显式清空：别的测试可能留下一个测试用的 `Sender`，
+         * 而 `send()` 会按事件类型分流 —— `KeyUp` 走 `TX`，但只要 `TX_CRIT`
+         * 里留着东西，后面新增的关键事件测试就会被污染。这里清成 `None`
+         * 让"关键通道没装"这件事在本测试里是确定的。 */
+        {
+            let mut g = TX_CRIT.lock().expect("TX_CRIT 锁不该中毒");
+            *g = None;
+        }
+        let before = dropped_events();
+        // 容量 2：前两条进得去，第三条必须被丢掉（`_rx` 一直不收）
+        send(Ev::KeyUp(1));
+        send(Ev::KeyUp(2));
+        send(Ev::KeyUp(3));
+        assert_eq!(dropped_events() - before, 1, "第三条应被丢弃并记一次");
+        // ⚠ `_rx` 必须一直活着：提前 drop 会让 `try_send` 返回 `Disconnected`
+        //   而不是 `Full`，那就测不到"满了丢弃"这条路了。
+        {
+            let mut g = TX.lock().expect("TX 锁不该中毒");
+            *g = None;
+        }
+    }
+
+    /// v3.0.6：`Down` / `Up` 走独立无界通道，**一条都不能丢**。
+    ///
+    /// 这条守的是 QA 指出的那个静默失效：v3.0.5 只有一条有界通道，消费线程
+    /// 被取词流程拖住时键盘事件会把 256 条队列灌满，于是鼠标手势的 `Down` /
+    /// `Up` 被挤掉 —— 整次划词不触发，**而且日志里一个字都没有**。
+    ///
+    /// 构造方式：把主通道换成一个容量 1 且**永不收**的测试通道（模拟"消费线程
+    /// 卡死"），再灌进 10 条 `Down` / `Up` —— 断言它们全部进了关键通道、
+    /// 且 `dropped_events()` 一个都没涨。
+    #[test]
+    fn 关键事件走独立通道永不丢弃() {
+        use std::sync::mpsc::{channel, sync_channel};
+        let _串行 = 串行锁();
+        // 主通道：容量 1 且不收 → 普通事件立刻开始被丢。
+        let (tx, _rx_main) = sync_channel::<Ev>(1);
+        {
+            let mut g = TX.lock().expect("TX 锁不该中毒");
+            *g = Some(tx);
+        }
+        // 关键通道：无界，接收端留在这里用来点数。
+        let (tx_crit, rx_crit) = channel::<Ev>();
+        {
+            let mut g = TX_CRIT.lock().expect("TX_CRIT 锁不该中毒");
+            *g = Some(tx_crit);
+        }
+
+        let before = dropped_events();
+        for i in 0..10 {
+            send(Ev::Down(i, i, i as u32, false, false));
+            send(Ev::Up(i, i, i as u32, false));
+        }
+        // ① 关键通道里必须正好躺着 20 条，一条不少。
+        let mut got = 0usize;
+        while rx_crit.try_recv().is_ok() {
+            got += 1;
+        }
+        assert_eq!(got, 20, "10 组 Down/Up 必须全部进关键通道，实际收到 {got} 条");
+        // ② 关键事件一条都不该被计入"丢弃"。
+        assert_eq!(
+            dropped_events(),
+            before,
+            "关键事件走了有界通道并被丢弃 —— 这正是 QA 指出的静默失效"
+        );
+        // ③ 对照组：普通事件在同样的条件下**确实**会被丢（证明上面的
+        //    "没涨"不是因为测试根本没走到丢弃那条路）。
+        send(Ev::KeyUp(1));
+        send(Ev::KeyUp(2));
+        send(Ev::KeyUp(3));
+        assert!(
+            dropped_events() > before,
+            "普通事件应该因为主通道满而被丢弃并计数 —— \
+             如果这里也没涨，说明本测试的前提（通道确实是满的）不成立"
+        );
+
+        // 收尾：两个全局槽位都要还原，否则会污染同进程里的其它测试。
+        {
+            let mut g = TX.lock().expect("TX 锁不该中毒");
+            *g = None;
+        }
+        {
+            let mut g = TX_CRIT.lock().expect("TX_CRIT 锁不该中毒");
+            *g = None;
+        }
+    }
+
+    /// v3.0.6：`send` 必须按事件类型分流。
+    ///
+    /// 这条是给"以后有人把 `send` 改回单一通道"上的保险 —— 那种回退不会让
+    /// 任何现有功能报错，只会让划词在消费线程繁忙时静默失效，
+    /// 而上面那条行为测试只有配合这条结构断言才拦得住"分流被删掉但恰好
+    /// 测试里的通道没满"的情况。
+    #[test]
+    fn send按事件类型分流到两条通道() {
+        let src = include_str!("hook.rs");
+        /* 找 `fn send(` 的函数体（不是 `send_critical` / `send_normal`）。
+         *
+         * ⚠ 不能写 `&src[at..at + 400]` —— 源码里有中文（3 字节 UTF-8），
+         * 固定字节偏移可能落在字符中间，直接 panic。这里按"下一个顶层 `}`"
+         * 截断，天然落在 ASCII 边界上。 */
+        let at = src.find("fn send(e: Ev)").expect("找不到 fn send(e: Ev)");
+        let tail = &src[at..];
+        let body = &tail[..tail.find("\n}\n").unwrap_or(tail.len())];
+        assert!(
+            body.contains("Ev::Down(..) | Ev::Up(..)"),
+            "`send` 必须保留 `Ev::Down(..) | Ev::Up(..)` 这条分流判据 —— \
+             少了它，鼠标手势就会回到那条会被灌满的有界通道上"
+        );
+        assert!(
+            body.contains("send_critical(e)") && body.contains("send_normal(e)"),
+            "`send` 必须把关键事件交给 `send_critical`、其余交给 `send_normal`"
+        );
+        /* 关键通道必须是无界的 `Sender`（`send` 永不阻塞）。 */
+        assert!(
+            src.contains("Mutex<Option<Sender<Ev>>>"),
+            "关键通道必须是无界 `Sender` —— 换成有界 `SyncSender` 的话，\
+             满了要么阻塞钩子（撞 300ms 超时、钩子被系统静默摘掉），\
+             要么还是得丢（等于没修）"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -186,8 +415,6 @@ pub enum Ev {
     Down(i32, i32, u32, bool, bool),
     /// 左键抬起，同上。
     Up(i32, i32, u32, bool),
-    /// 拖动中的移动。只在左键按着时发（见 `mouse_proc` 里 `WM_MOUSEMOVE` 的注释）。
-    Move(i32, i32),
     /// 键盘按下。
     ///
     /// 字段：`(vk, 剪贴板序号, ctrl, alt, shift, win, 是不是我们自己注入的)`
@@ -226,14 +453,171 @@ pub enum Ev {
     RDown(i32, i32),
 }
 
-static TX: Mutex<Option<Sender<Ev>>> = Mutex::new(None);
+/// 事件 channel 的容量（v3.0.5）。
+///
+/// 256 条够用：一次正常手势只有 `Down` + `Up` 两条，一次按键是 `KeyDown` +
+/// `KeyUp` 两条；256 条意味着消费线程能卡住**几十秒**都不丢事件。再大没有
+/// 意义（真卡那么久早该丢了），再小则会把"取词流程慢一点"变成"事件被丢"。
+pub const CHANNEL_CAP: usize = 256;
 
+static TX: Mutex<Option<SyncSender<Ev>>> = Mutex::new(None);
+
+/// `Down` / `Up` 专用通道（v3.0.6）。
+///
+/// # 为什么必须和普通事件分开
+///
+/// v3.0.5 把全部事件塞进**一条**有界通道（`CHANNEL_CAP` = 256），满了就
+/// `try_send` 丢弃 —— 这对 `KeyDown` / `KeyUp` / `RDown` 是对的（丢一条只是
+/// 少一次响应，用户察觉不到），但对 `Down` / `Up` 是**灾难**：
+///
+///   · `Down` 丢了 → 消费线程的 `down` 还是 `None` → 紧接着的 `Up` 走
+///     `moved_far = false` 分支 → **整次划词被否掉**，用户看到"划了没反应"；
+///   · `Up` 丢了 → `down` 永远不被 `take()`，之后每次 `Down` 都会把上一轮的
+///     起点覆盖掉，手势状态彻底错乱；
+///   · **而且那次丢弃连日志都不会有**：`main.rs` 的记账写在 `Ev::Down` 分支里，
+///     要等**下一次成功的 Down** 才会报"累计丢弃 N 条"。也就是说用户连
+///     "我划词失灵了"这件事都看不到任何痕迹。
+///
+/// 消费线程被拖住（取词流程读剪贴板、模拟 Ctrl+C、等 OCR，单次能到几十秒）
+/// 时，键盘事件（`KeyDown`/`KeyUp`，尤其是按住 Ctrl 时的自动重复）会把 256
+/// 条的队列**灌满**，于是下一次鼠标手势的 `Down`/`Up` 就被键盘事件挤掉了。
+///
+/// # 为什么用**无界** `Sender` 而不是"容量 8 的有界通道"
+///
+/// 无界 `Sender::send` **永不阻塞**，正好满足"钩子回调绝不能阻塞"这条硬约束
+/// （阻塞 = 撞 300ms `LowLevelHooksTimeout` = 钩子被系统静默摘掉）。
+///
+/// 而无界会不会把 v3.0.5 那个"内存无上限增长"的问题带回来？**不会**：
+/// v3.0.5 那个问题的元凶是 `WM_MOUSEMOVE`（1000Hz 高刷鼠标 = 每秒上千条），
+/// 而 `Move` 在 v3.0.5 已经**彻底不进 channel** 了（改成 `fetch_max` 记最大位移）。
+/// 剩下 `Down` / `Up` 是**人手速度**：一次手势只有 2 条，一秒最多几次手势。
+/// 就算消费线程卡死 60 秒，积压也就几百条 × 24 字节 ≈ 几 KB。
+///
+/// "容量 8 的有界通道"在极端情况下（消费线程卡死期间用户连划 4 次以上）**仍会满**，
+/// 满了照样得丢 —— 那就没真正修掉这个 bug。所以这里用无界。
+static TX_CRIT: Mutex<Option<Sender<Ev>>> = Mutex::new(None);
+
+/// 因为 channel 满而**被丢掉**的事件数（v3.0.5）。
+///
+/// ⚠ 钩子回调里**只加计数、不写日志**：`win::log` 是文件 I/O，跑在系统输入
+/// 关键路径上会撞 300ms 的 `LowLevelHooksTimeout`，后果是钩子被系统静默摘掉。
+/// 由消费线程在 `Ev::Down` **和 `Ev::Up`** 分支里 `dropped_events()` 顺手看一眼、
+/// 变了才记一行（v3.0.6 补了 `Up`：只记 `Down` 的话，丢的是 `Down` 自己时
+/// 那次丢弃要等下一次成功的 `Down` 才报得出来）。
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// 累计被丢弃的事件数（给消费线程记账用）。
+pub fn dropped_events() -> u64 {
+    DROPPED.load(Ordering::Relaxed)
+}
+
+/// `Down` / `Up` 走专用无界通道（v3.0.6），其余事件继续走有界通道。
+///
+/// 拆成两个函数是为了让"关键事件永不丢"这条在代码结构上一眼可见 ——
+/// `send` 里那句 `matches!` 就是这个 bug 的全部修法。
 fn send(e: Ev) {
-    if let Ok(g) = TX.lock() {
+    if matches!(e, Ev::Down(..) | Ev::Up(..)) {
+        send_critical(e);
+    } else {
+        send_normal(e);
+    }
+}
+
+/// 关键事件（`Down` / `Up`）：无界通道，**永不阻塞、永不丢弃**。
+///
+/// 无界 `Sender::send` 只做一次节点分配 + 一把内部锁，不会阻塞，
+/// 所以放在钩子回调里是安全的（见 `TX_CRIT` 的注释）。
+fn send_critical(e: Ev) {
+    if let Ok(g) = TX_CRIT.lock() {
         if let Some(tx) = g.as_ref() {
+            // `Err` 只可能是 `Disconnected`（消费线程已退出）—— 进程都要没了。
             let _ = tx.send(e);
         }
     }
+}
+
+/// 普通事件（`KeyDown` / `KeyUp` / `RDown`）：有界通道，满了丢弃并计数。
+fn send_normal(e: Ev) {
+    if let Ok(g) = TX.lock() {
+        if let Some(tx) = g.as_ref() {
+            // ⚠ v3.0.5：必须 `try_send`，不能用 `send` —— `SyncSender::send`
+            // 在队列满时会**阻塞**，而这里是低级钩子回调，阻塞 = 撞 300ms 超时
+            // = 钩子被系统摘掉且不通知我们。满了就丢、记数，交给消费线程去说。
+            if let Err(TrySendError::Full(_)) = tx.try_send(e) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            // `Disconnected`（消费线程已退出）不用管：进程都要没了。
+        }
+    }
+}
+
+/* ── 拖动轨迹（v3.0.5：不进 channel） ───────────────────────────────
+ *
+ * 消费线程对 `Move` 的全部需求只有一句：`Ev::Up` 时判断
+ * "这次手势里有没有哪一刻离起点超过 4px"（`dragging` 只在 `Ev::Up` 被读一次，
+ * 见 main.rs 的 `let was = dragging || moved_far;`）。
+ *
+ * 所以不必把上千条坐标搬过去 —— 在钩子里用 `fetch_max` 记**最大位移**即可：
+ *   · 零 channel 压力、零堆分配（原来每条 Move 都要抢 `TX` 的 Mutex + 分配节点）；
+ *   · 语义与原来**完全等价**（"有没有超过 4px" 就是 "max 位移 > 4"）；
+ *   · 而且更可靠：原来 Move 被系统合并/丢失时 `dragging` 会恒 false
+ *     （r93 专门修过这个"快速划不弹"的 bug），最大值不会丢。
+ *
+ * ⚠ 顺序：钩子在 `WM_LBUTTONDOWN` 先 `note_down`（清零 + 记起点）再 `send(Down)`；
+ * 之后所有 Move 都 `fetch_max` 进来；消费线程收到 `Ev::Up`（排在最后一条 Move
+ * 之后）时 `take_move_max()`。所以不存在"读到上一次手势的残留"。
+ */
+static DOWN_X: AtomicU32 = AtomicU32::new(0);
+static DOWN_Y: AtomicU32 = AtomicU32::new(0);
+static MAX_DX: AtomicU32 = AtomicU32::new(0);
+static MAX_DY: AtomicU32 = AtomicU32::new(0);
+
+/// 左键按下：记下起点并把上一轮的最大位移清零。
+fn note_down(x: i32, y: i32) {
+    DOWN_X.store(x as u32, Ordering::Relaxed);
+    DOWN_Y.store(y as u32, Ordering::Relaxed);
+    MAX_DX.store(0, Ordering::Relaxed);
+    MAX_DY.store(0, Ordering::Relaxed);
+}
+
+/// 拖动中的一帧：把"离起点多远"并进最大值里（只增不减）。
+fn note_move(x: i32, y: i32) {
+    let dx = (x - DOWN_X.load(Ordering::Relaxed) as i32).unsigned_abs();
+    let dy = (y - DOWN_Y.load(Ordering::Relaxed) as i32).unsigned_abs();
+    MAX_DX.fetch_max(dx, Ordering::Relaxed);
+    MAX_DY.fetch_max(dy, Ordering::Relaxed);
+}
+
+/// 取走本次手势的最大位移 `(dx, dy)`（像素），并清零。
+///
+/// 消费线程在 `Ev::Up` 时调一次。返回的是**绝对值**，
+/// 判据 `(dx > 4 || dy > 4)` 与旧代码 `(x - dx).abs() > 4 || (y - dy).abs() > 4`
+/// 逐字等价。
+///
+/// # ⚠ 已知窄竞争（v3.0.6 记录，**本次不改**）
+///
+/// `note_down`（钩子线程）和 `take_move_max`（消费线程）都在动同一组原子量，
+/// 而且**没有任何互斥**。存在这样一个窗口：
+///
+///   1. 用户完成手势 A，钩子 `send(Up)`；
+///   2. 消费线程还没排到这条 `Up`（它正被上一次的取词流程拖住）；
+///   3. 用户**极快**地开始了手势 B —— 钩子 `note_down` 把 `MAX_DX/MAX_DY` 清零；
+///   4. 消费线程这才处理手势 A 的 `Up`，`take_move_max()` 读到的是**手势 B 的**
+///      （已被清零的）值 → 手势 A 的拖拽判定可能从 true 翻成 false。
+///
+/// QA 判为概率极低（要"消费线程被拖住" **且** "用户在同一次卡顿里完成两次手势"
+/// 同时成立），**本轮不改逻辑**。真要修的话方向是给每条 `Ev::Up` 带上自己的
+/// 最大位移快照（钩子里当场 `swap` 出来塞进事件），代价是 `Ev` 多两个字段 +
+/// 每条 `Up` 一次 `swap`；这属于独立的后续项。
+///
+/// 注意 v3.0.6 把 `Down` / `Up` 改走独立无界通道（`TX_CRIT`）之后，
+/// 这两条事件**不会再因为通道满而丢**，所以"消费线程排到 Up"的时刻只取决于
+/// 它自己有多忙 —— 这个窗口的成因没变，概率也没变。
+pub fn take_move_max() -> (u32, u32) {
+    (
+        MAX_DX.swap(0, Ordering::Relaxed),
+        MAX_DY.swap(0, Ordering::Relaxed),
+    )
 }
 
 const LLMHF_INJECTED: u32 = 0x0000_0001;
@@ -259,9 +643,12 @@ fn allow_injected() -> bool {
         if crate::QS_LITE_PORTABLE {
             return true;
         }
-        std::env::var("QS_ALLOW_INJECTED")
-            .map(|v| v == "1")
-            .unwrap_or(false)
+        /* ⚠ v3.0.5：收进 `win::test_escape_flag` 的门 —— **release 构建下失效**。
+         *
+         * 放开"被注入的鼠标事件"意味着任何能调 SendInput 的进程都能凭空
+         * 触发一次划词取词（进而模拟复制、往用户焦点窗口发按键）。以前这条
+         * 在正式版里也是活的。自动化测试用 debug 构建跑，不受影响。 */
+        crate::win::test_escape_flag("QS_ALLOW_INJECTED")
     })
 }
 
@@ -301,30 +688,36 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
         if allow_injected() || info.flags & LLMHF_INJECTED == 0 {
             let msg = w.0 as u32;
             match msg {
-                WM_LBUTTONDOWN => send(Ev::Down(
-                    info.pt.x,
-                    info.pt.y,
-                    info.time,
-                    win::ctrl_down(),
-                    win::text_surface_at(info.pt.x, info.pt.y) || win::cursor_is_ibeam(),
-                )),
+                WM_LBUTTONDOWN => {
+                    /* ⚠ v3.0.5：起点要在 `send(Down)` **之前**记好，
+                     * 否则消费线程可能先收到 Down、钩子才把上一轮的最大位移清掉。 */
+                    note_down(info.pt.x, info.pt.y);
+                    send(Ev::Down(
+                        info.pt.x,
+                        info.pt.y,
+                        info.time,
+                        win::ctrl_down(),
+                        win::text_surface_at(info.pt.x, info.pt.y) || win::cursor_is_ibeam(),
+                    ));
+                }
                 WM_LBUTTONUP => send(Ev::Up(
                     info.pt.x,
                     info.pt.y,
                     info.time,
                     win::ctrl_down(),
                 )),
-                /* ⚠ 鼠标移动**只在左键按着的时候**才转发。
+                /* ⚠ 鼠标移动**只在左键按着的时候**才处理。
                  *
                  * 钩子回调跑在系统输入链路上，有 LowLevelHooksTimeout（默认
                  * 300ms）盯着：超时系统会把钩子**摘掉**且不通知我们。
-                 * 而 WM_MOUSEMOVE 在 1000Hz 的高刷鼠标上是每秒上千条 ——
-                 * 每条都塞 channel，消费线程光取消息就把一个核占满，回调本身
-                 * 还排在链路上。消费侧真正需要的只是"拖动中的轨迹"
-                 * （判拖选），左键没按下时的移动一律没有用。 */
+                 * 而 WM_MOUSEMOVE 在 1000Hz 的高刷鼠标上是每秒上千条。
+                 *
+                 * v3.0.5：这里不再往 channel 里塞 `Ev::Move` 了 —— 消费线程
+                 * 只需要"最大拖动位移"这一个数，改成 `fetch_max` 记在原子里
+                 * （见文件头那段说明）。左键没按下时的移动一律不处理。 */
                 WM_MOUSEMOVE => {
                     if win::left_down() {
-                        send(Ev::Move(info.pt.x, info.pt.y));
+                        note_move(info.pt.x, info.pt.y);
                     }
                 }
                 // ⚠ 只在 **DOWN** 时发 RDown。以前 DOWN / UP 都发 —— 结果菜单在
@@ -428,9 +821,18 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
 /// 用户侧的表现是"用了一会儿之后划词就不灵了，重启才好"。
 ///
 /// 现在循环退出后会重新装一次（最多 5 次），并在日志里留下痕。
-pub fn spawn(tx: Sender<Ev>) {
+///
+/// # v3.0.6：多收一个 `tx_crit`
+///
+/// `Down` / `Up` 走独立的无界通道（见 `TX_CRIT` 的注释），所以调用方要传两个
+/// 发送端过来。两个都要在**装钩子之前**装进全局槽位 —— 钩子一装上就可能立刻
+/// 收到事件，那时槽位还是 `None` 的话这条事件会被静默丢掉。
+pub fn spawn(tx: SyncSender<Ev>, tx_crit: Sender<Ev>) {
     if let Ok(mut g) = TX.lock() {
         *g = Some(tx);
+    }
+    if let Ok(mut g) = TX_CRIT.lock() {
+        *g = Some(tx_crit);
     }
     std::thread::Builder::new()
         .name("qs-hooks".into())

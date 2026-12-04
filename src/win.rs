@@ -198,10 +198,10 @@ fn log_on() -> bool {
         if crate::QS_LITE_PORTABLE {
             return true;
         }
-        if std::env::var("QS_DEBUG").map(|v| v == "1").unwrap_or(false) {
+        if test_escape_flag("QS_DEBUG") {
             return true;
         }
-        if std::env::var("QS_LOG").map(|v| v == "1").unwrap_or(false) {
+        if test_escape_flag("QS_LOG") {
             return true;
         }
         crate::config::data_dir().join("log.on").exists()
@@ -256,7 +256,7 @@ pub fn log(msg: &str) {
 pub fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("QS_TRACE").map(|v| v == "1").unwrap_or(false) && log_on()
+        test_escape_flag("QS_TRACE") && log_on()
     })
 }
 
@@ -267,6 +267,59 @@ pub fn trace(msg: &str) {
     let Some(tx) = log_writer() else { return };
     let line = format!("[{}] [trace] {}", now_stamp(), msg);
     let _ = tx.try_send(line);
+}
+
+/* ------------------------------------------------------------------ */
+/* 测试逃生口的统一闸门（v3.0.5）                                        */
+/* ------------------------------------------------------------------ */
+
+/// 读一个**仅测试用**的环境变量；release 构建下一律当作"没设"。
+///
+/// # 为什么要有这道门
+///
+/// 本仓库有 40+ 个 `QS_*` 环境变量，注释里几乎都写着"仅测试用 / 排障用"，
+/// 但**以前没有任何编译期或运行期闸门** —— release 构建照样读。其中有几条
+/// 的后果不是"调试信息多了一行"，而是把**信任根**整个换掉：
+///
+///   · `QS_UPDATE_API` / `QS_UPDATE_WEB` / `QS_GITHUB_ASSET_API` ……
+///     把自动更新的**来源**指到任意地址 —— 终点是替换用户机器上的 exe；
+///   · `QS_WECHAT_OCR_EXE` / `QS_WECHAT_LIB_DIR`
+///     把要 `LoadLibrary` 的** DLL 路径**指到任意目录；
+///   · `QS_ALLOW_KEYMSG` / `QS_SKIP_SENDINPUT` / `QS_FORCE_OCR`
+///     改写"往用户焦点窗口注入按键 / 复制"这套行为。
+///
+/// 同用户的低完整性进程只要能写 HKCU 环境变量就能设它们；配合项目自带的
+/// `auto_elevate`（计划任务以最高权限启动），就是从普通用户到 SYSTEM 的
+/// 完整持久化路径。
+///
+/// # 现在的规则
+///
+/// **release 构建（`debug_assertions` 关）下这些变量彻底失效。** debug 构建
+/// 和 `cargo test` 不受影响 —— `tools/` 下的 E2E 探针本来就该用 debug 构建跑
+/// （CI 的 E2E 只做 `node --check` 与 `run.js --list`，不实际运行）。
+///
+/// ⚠ 返回 `None` 时调用方必须走"写死的生产默认值"，**不许**因此报错或降级。
+#[inline]
+pub fn test_escape_hatch(name: &str) -> Option<String> {
+    if cfg!(any(debug_assertions, test)) {
+        std::env::var(name).ok().filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    }
+}
+
+/// `test_escape_hatch` 的布尔版：变量值恰好是 `"1"` 才算开。
+///
+/// 与 `test_escape_hatch` 同一道门（release 下恒为 `false`）。单独给一个
+/// 函数是因为仓库里绝大多数逃生口都是 `== "1"` 的开关，写成
+/// `test_escape_hatch(n).as_deref() == Some("1")` 满屏都是噪声。
+#[inline]
+pub fn test_escape_flag(name: &str) -> bool {
+    if cfg!(any(debug_assertions, test)) {
+        std::env::var(name).map(|v| v == "1").unwrap_or(false)
+    } else {
+        false
+    }
 }
 
 /// **同步**写一行日志（绕过后台队列，直接落盘）。
@@ -631,7 +684,13 @@ pub fn relaunch_as_admin() -> bool {
      *
      * v2.23.117：开机自启拉起的实例还要把 `--autostart` 一起带过去 ——
      * 提权后的新进程是"真正干活的那一个"，它必须知道自己是开机启动的
-     * （日志 / 等 shell / 下次自检都要用）。 */
+     * （日志 / 等 shell / 下次自检都要用）。
+     *
+     * ⚠⚠ v3.0.6（M1 修正）：`QS_BOOT` **必须裸读**，不能走 `test_escape_flag` ——
+     * 它和 `QS_TAKEOVER` 一样是**生产机制**（`main.rs` 的 `boot_start` 也读它，
+     * 两处共同决定"提权重启后还是不是开机自启"）。门控掉之后提权后的实例会
+     * 丢掉"我是开机启动的"这个事实：日志分不清、shell 就绪等待被跳过
+     * （托盘图标挂不上）。安全面上它只是"多带一个命令行参数"，不是提权面。 */
     let boot = BOOT_START.load(std::sync::atomic::Ordering::SeqCst)
         || std::env::var("QS_BOOT").map(|v| v == "1").unwrap_or(false);
     let wparams = wide(if boot { "--takeover --autostart" } else { "--takeover" });
@@ -1074,6 +1133,20 @@ pub fn already_running() -> bool {
             tag
         };
         let name = wide(&format!("Local\\QuickAchieve-8F42A1C6-SingleInstance{tag}"));
+        /* ⚠⚠ v3.0.6（M1 修正）：`QS_TAKEOVER` **必须裸读**，绝不能走
+         * `test_escape_flag` —— 我在 M1 里一度把它门控了，那是**功能回归**：
+         *
+         * 它有**生产写端**：`update_cmds.rs:490` 的 `cmd.env("QS_TAKEOVER", "1")`
+         * （"更新并重启"拉起新进程时带的）和 `main.rs` 里 `--takeover` 参数翻译成
+         * `set_var`。一旦读端在 release 下恒为 false，新进程起来就判"已有一个在跑"
+         * → **立刻自杀**；老进程那边也退出了 → 用户点了「更新并重启」，
+         * **两个进程都没了** —— 这正是 v1.3.0 修掉的那个真 bug（见上面的注释）。
+         *
+         * 而且 release 产物里 `QS_TAKEOVER` 这个字符串**本来就该在**（写端要它），
+         * 所以它不属于"逃生口字符串取证应归零"的那一类。
+         *
+         * 安全面：它只能让本进程"多等一会儿再启动"，拿不到任何新能力
+         * （不能改更新源、不能跳过密码、读不到凭据），不是提权面。 */
         let takeover = std::env::var("QS_TAKEOVER").map(|v| v == "1").unwrap_or(false);
 
         /* 交班模式：老进程正在退出，等它把互斥体让出来。
@@ -2328,7 +2401,7 @@ fn uia_selection_text_inner(pt_end: POINT, pt_start: POINT) -> UiaOutcome {
 /// QS_UIA_PROBE_WAKE=event / msg / both / all 分别验证；QS_UIA_PROBE_WAKE_MS 给
 /// Chromium 建树的等待时间（树是渲染进程异步搭的，唤醒后要等一会儿）。
 fn uia_probe_wake(auto: &IUIAutomation, fg: HWND, pt: Option<POINT>) {
-    let mode = std::env::var("QS_UIA_PROBE_WAKE").unwrap_or_default();
+    let mode = test_escape_hatch("QS_UIA_PROBE_WAKE").unwrap_or_default();
     let want_event = mode.contains("event") || mode.contains("both") || mode.contains("all");
     let want_msg = mode.contains("msg") || mode.contains("objid1")
         || mode.contains("ahk") || mode.contains("both") || mode.contains("all");
@@ -2444,8 +2517,7 @@ fn uia_probe_wake(auto: &IUIAutomation, fg: HWND, pt: Option<POINT>) {
     }
     if !mode.is_empty() {
         // Chromium 的无障碍树是渲染进程异步搭的，唤醒后必须等一会儿再查
-        let wait_ms: u64 = std::env::var("QS_UIA_PROBE_WAKE_MS")
-            .ok()
+        let wait_ms: u64 = test_escape_hatch("QS_UIA_PROBE_WAKE_MS")
             .and_then(|s| s.parse().ok())
             .unwrap_or(900);
         println!("uia: wake 后等 {wait_ms}ms 让对方建树…");
@@ -2466,8 +2538,7 @@ pub fn uia_probe(pt: Option<POINT>) {
         };
         // QS_UIA_PROBE_PID：指定要探的目标进程 pid（找它的可见顶层窗口）。
         // 不给就用前台窗口 —— 生产场景里浏览器常常不是前台，pid 直指更真实。
-        let fg = std::env::var("QS_UIA_PROBE_PID")
-            .ok()
+        let fg = test_escape_hatch("QS_UIA_PROBE_PID")
             .and_then(|s| s.trim().parse::<u32>().ok())
             .and_then(|pid| {
                 let desktop = GetDesktopWindow();
@@ -2495,7 +2566,7 @@ pub fn uia_probe(pt: Option<POINT>) {
         // QS_UIA_PROBE_FG=1：把目标窗口强制调到前台再探。
         // 疑点：Chromium 可能不给**后台标签页**建内容树（Edge 后台时两次唤醒实验
         // 框架树纹丝不动）；真实划词时浏览器恰恰是前台的，探针要复现这个条件。
-        if std::env::var("QS_UIA_PROBE_FG").is_ok() && !fg.0.is_null() {
+        if test_escape_hatch("QS_UIA_PROBE_FG").is_some() && !fg.0.is_null() {
             println!(
                 "uia: QS_UIA_PROBE_FG=1，强制前台化 hwnd=0x{:x}",
                 fg.0 as usize

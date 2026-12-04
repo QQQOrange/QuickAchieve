@@ -102,14 +102,55 @@ function iconNode(name, size) {
     if (custom) {
         node = document.createElement('img');
         node.src = custom;
+        /* ⚠ v3.0.5：补 `alt`。这三条分支建的 <img> 以前都没有 alt，
+         * 屏幕阅读器会把 700+ 行引擎图标逐个念成图片文件名（`data:image/...`
+         * 那一长串），等于给读屏用户加了一堵墙。旁边的文字已经写了引擎名，
+         * 图标纯属装饰，所以 `alt=''`（空 = 读屏跳过）才是对的 ——
+         * 写成引擎名反而会重复念一遍。 */
+        node.alt = '';
+        /* ⚠ v3.0.6：用户自定义图标也要按品牌名挂 `qs-mono`。
+         *
+         * v3.0.5 只在第三条（`eng.iconFile`）分支挂了 `qs-mono`，于是
+         * `overrideIcons`（用户在图库里挑的 / 图标编辑器存的）和 `dirIcons`
+         * （用户丢进 icons 目录的）这两条**优先级更高**的分支都漏了。
+         * 后果：用户给 GitHub 换了一张纯黑图标（很常见 —— 官方 logo 本来就是
+         * 纯黑），强制暗色主题下这张图落在深色底上就**完全看不见**，
+         * 而同一张图在横条/引擎自带图标的路径上却是正常反色的 ——
+         * 用户看到的是"我换了图标之后它就消失了"。
+         *
+         * 判据用**引擎名**（`MONO_BRAND.has(name)`）而不是"图是不是纯黑"：
+         * 后者要读像素、700+ 行列表里代价太高，而且用户换的图未必和官方
+         * 同色。品牌名单是既有口径（`bar.js` 的 `buildIconInner` 在 `dir` /
+         * `iconFile` 两条分支上也是这么判的），这里只是把 `custom` / `dir`
+         * 两支补齐。 */
+        if (MONO_BRAND.has(name)) {
+            node.classList.add('qs-mono');
+        }
     } else if (dir) {
         node = document.createElement('img');
         node.src = dir;
+        node.alt = '';
+        /* 同上（v3.0.6）：`dirIcons` 分支也要挂。`bar.js` 的 `buildIconInner`
+         * 在这条分支上本来就返回 `mono: MONO_BRAND.has(engineName)`，
+         * 设置页此前没挂 —— 同一个引擎在横条反色、在设置页不反色。 */
+        if (MONO_BRAND.has(name)) {
+            node.classList.add('qs-mono');
+        }
     } else if (eng.iconFile) {
         node = document.createElement('img');
         node.src = 'data/icons/' + eng.iconFile;
-        if (MONO_BRAND.has(name) && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-            node.style.filter = 'invert(1) brightness(1.7)';
+        node.alt = '';
+        /* ⚠ v3.0.5：这里以前用 `matchMedia('(prefers-color-scheme: dark)')`
+         * 决定要不要给纯黑品牌图标反色。问题是**应用主题和系统主题可以不一致** ——
+         * 用户在设置里把本软件强制成暗色、而系统还是浅色时，这些纯黑图标
+         * （GitHub / Apple / X 之类）落在深色底上就**完全看不见**；反过来
+         * 强制浅色 + 系统暗色时又会被反成白色，一样看不见。
+         *
+         * 现在改成挂 `qs-mono` 类，由 CSS 按**应用主题**（`data-theme`）
+         * 决定反不反色，和横条那边同一套（见 `bar.css` 的
+         * `.stage.qs-dark .ico.qs-mono > img`）。这条规则在 `settings.css` 里。 */
+        if (MONO_BRAND.has(name)) {
+            node.classList.add('qs-mono');
         }
     } else {
         node = document.createElement('span');
@@ -3665,7 +3706,13 @@ function qsSetText(id, s) {
 }
 
 /* ==================== 设置项搜索（v2.23.41） ==================== */
-let findCursor = -1;
+/* ⚠ v3.0.5：这里原本还有一句 `let findCursor = -1;` —— **孤儿**。
+ *
+ * 搜索的运行时状态（`findIndex` / `findCursor`）v2.23.107 起就搬进
+ * `settings-search.js` 的 IIFE 里了，这个模块级变量从那以后**没有任何读写**
+ * （全仓 grep 只有这一处声明）。它不只是多余：模块级 `let` 会让任何
+ * 以后想"在 settings.js 里也看一眼光标位置"的人以为这里是权威值，
+ * 实际拿到的是永远为 -1 的死值 —— 比没有更糟。删掉。 */
 
 function findBuildIndex() {
     const out = window.QSSearch ? window.QSSearch.buildIndex(pyInitialsOf) : [];
@@ -8377,6 +8424,10 @@ listen('qs://wd-list', (ev) => renderWdList(ev.payload));
 async function refreshWdPreview() {
     const out = $('wdPreview');
     if (!out) return;
+    // ⚠ v3.0.5：明文警告与地址预览是**两件事**，但触发时机完全一样（输入 + 广播回填），
+    // 所以挂在同一个入口里，省得以后有人加了新的刷新路径只调一半。
+    // 注意它必须在下面那个 `if (!url.trim())` 之前调 —— 地址清空时警告也得跟着收起来。
+    syncWdPlainWarn();
     const url = $('w-webdavUrl').value || '';
     if (!url.trim()) {
         out.hidden = true;
@@ -8407,6 +8458,28 @@ async function refreshWdPreview() {
         + r.url + '（每次备份一个新文件，本地与云端同名，例如 ' + r.sample + '）';
 }
 $('w-webdavUrl').addEventListener('input', refreshWdPreview);
+
+/** ⚠ v3.0.5：地址是 `http://` 时亮出「明文传输」警告（元素见 settings.html 的 #wdPlainWarn）。
+ *
+ *  为什么必须提示：后端 `webdav::auth_header` 发的是 `Basic base64(账号:密码)`，
+ *  base64 **不是加密**，只是编码 —— 明文 http 下凭据在链路上裸奔，同网段的
+ *  任何人、路由器、运营商都能直接还原出明文密码。这跟「地址填错」是两类问题：
+ *  前者是安全问题，后者是拼写问题，UI 上必须分开（CSS 里也是两条规则）。
+ *
+ *  为什么只警告不拦：用户自己的内网 WebDAV（NAS / `http://localhost`）本来就没有
+ *  https，拦死等于把这个功能废掉。
+ *
+ *  ⚠ 判据只看**用户填的原文**，不去猜后端补全后的结果：后端 `normalize_input`
+ *  只在用户**没写协议头**时才补 `https://`，写了 `http://` 就原样尊重（见
+ *  webdav.rs 里「已经写了 http:// 就尊重用户」那句注释）。所以「原文以 http:// 开头」
+ *  与「最终请求走明文」是一一对应的，不会误报。 */
+function syncWdPlainWarn() {
+    const el = $('wdPlainWarn');
+    const input = $('w-webdavUrl');
+    if (!el || !input) return;
+    const url = (input.value || '').trim().toLowerCase();
+    el.hidden = !url.startsWith('http://');
+}
 
 /* ================================================================== */
 /* 收藏夹                                                              */

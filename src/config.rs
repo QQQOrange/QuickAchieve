@@ -3274,7 +3274,10 @@ pub fn webview_data_dir() -> PathBuf {
     static C: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     C.get_or_init(|| {
         /* ① 显式指定目录（调试 / 想放别处） */
-        if let Ok(d) = std::env::var("QS_WEBVIEW_CACHE_DIR") {
+        /* ⚠ v3.0.6（M1）：调试钩子。它能把 WebView2 的用户数据目录指到任意
+         * 位置 —— 那里面是浏览器 profile，攻击者预先放一份就能影响渲染环境。
+         * 收进逃生口门：release 下恒为 None，永远用默认目录。 */
+        if let Some(d) = crate::win::test_escape_hatch("QS_WEBVIEW_CACHE_DIR") {
             let d = d.trim();
             if !d.is_empty() {
                 let p = PathBuf::from(d);
@@ -3283,8 +3286,13 @@ pub fn webview_data_dir() -> PathBuf {
                 return p;
             }
         }
-        /* ② 想保留缓存（启动更快）：QS_WEBVIEW_CACHE=persist */
-        if std::env::var("QS_WEBVIEW_CACHE")
+        /* ② 想保留缓存（启动更快）：QS_WEBVIEW_CACHE=persist
+         *
+         * v3.0.6：改走逃生口门。原来裸读 `std::env::var` —— 任何人只要能注入
+         * 环境变量，就能把 WebView2 缓存目录从「%TEMP% 下退出即删」改成「长期
+         * 留在 data_dir 里」。缓存里是 Chromium 的 HTTP 缓存 / localStorage，
+         * 长期落盘等于给敏感数据多留一份拷贝。release 下恒不生效。 */
+        if crate::win::test_escape_hatch("QS_WEBVIEW_CACHE")
             .map(|v| v.eq_ignore_ascii_case("persist"))
             .unwrap_or(false)
         {
@@ -5819,6 +5827,88 @@ pub fn flush_saves() {
     st.want = Want::Debounce;
 }
 
+/// panic 现场专用的 best-effort flush（v3.0.6）。
+///
+/// # 为什么不能直接在 panic hook 里调 `flush_saves()`
+///
+/// `flush_saves()` 有两处"无限等"，在 panic 现场都可能变成**进程挂死**：
+///
+///   ① `lock_slot()` 里的 `SLOT.lock()` —— panic 可能就发生在**正攥着这把锁**的
+///      帧里（`save_deferred` / `flush_saves` / `writer_loop` 内部都可能 panic）。
+///      `std::sync::Mutex` **不是可重入的**，同一线程再 `lock()` 一次就是永久
+///      死锁：进程既不退出也不 abort，用户看到的是"程序卡住不动、点什么都没反应"。
+///      **那比丢掉 200ms 的配置严重得多**，所以这里用 `try_lock`。
+///   ② `while ... { SLOT_CV.wait(st) }` —— 写盘线程自己卡住（磁盘忙 / Argon2id
+///      派生慢 / 杀毒软件拦）时无限等。这里用 `wait_timeout` 封顶。
+///
+/// # 三个"绝不"的口径
+///
+///   · 绝不阻塞在锁上（`try_lock`）：拿不到就**放弃这次 flush**，
+///     槽里的 `pending` 还在，写盘线程闲下来照样会写。
+///   · 绝不无限等写盘线程（`PANIC_FLUSH_BUDGET` 封顶）：超时就把 `want` 还原成
+///     `Debounce` 直接返回，panic 流程继续走（进程该退就退）。
+///   · 绝不 panic：panic hook 里再 panic = 直接 abort 且丢掉 panic 信息，
+///     所以这里没有任何 `unwrap` / 算术溢出 / 索引越界。
+///
+/// # 为什么中毒（Poisoned）还要继续
+///
+/// 槽被中毒恰恰说明"有线程 panic 时正攥着它" —— 而 `pending` 里躺着的就是
+/// 用户刚改完、最该救的那份配置。所以 `Poisoned` 要 `into_inner()` 继续用，
+/// 只有 `WouldBlock`（锁真被别人/自己攥着）才放弃。
+pub fn flush_saves_for_panic() {
+    if IS_WRITER.with(|f| f.get()) {
+        // 写盘线程自己 panic：它正在 `save_to` 里，等自己写完是死锁。
+        return;
+    }
+    let mut st = match SLOT.try_lock() {
+        Ok(g) => g,
+        // 中毒 = 某个线程 panic 时正攥着它。槽里的 pending 正是要救的东西，继续。
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        // 锁被别人（或本线程自己）攥着：宁可少写这一次，也不能把 panic 变成挂死。
+        //
+        // ⚠ v3.0.7（L9）：原来这里是**裸 `return`、零日志**。那意味着
+        // "panic 时锁被别人攥着 → 这次 flush 被放弃 → 用户刚改完、最多 200ms 的
+        // 配置改动丢了"在日志里**一个字都没有** —— 事后排查"我的设置怎么没存上"
+        // 时完全无从下手。补一行日志把这件事说出来。
+        //
+        // ⚠⚠ 必须用 `log_sync` 而不是 `log`：这条日志是在 **panic hook** 里打的，
+        // 进程大概率马上退出。`win::log` 走的是异步队列（`try_send`，队列满就直接
+        // 丢）—— `log_sync` 的 doc 明说这种场景"走队列这一行会直接丢"。用 `log`
+        // 等于把这条"我丢了你 200ms 配置"的关键线索赌在一个马上要消失的进程里。
+        Err(std::sync::TryLockError::WouldBlock) => {
+            crate::win::log_sync(
+                "config: panic 现场 flush 被放弃（SLOT 锁被占用）—— \
+                 排队中的待写配置可能丢失（最多 200ms 内的改动）",
+            );
+            return;
+        }
+    };
+    st.want = Want::Flush;
+    SLOT_CV.notify_all();
+    let deadline = std::time::Instant::now() + PANIC_FLUSH_BUDGET;
+    while st.pending.is_some() || st.busy {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let left = deadline - now;
+        st = SLOT_CV
+            .wait_timeout(st, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    // 无论有没有写完都还原：留着 `Flush` 会让写盘线程此后每次都跳过 200ms 去抖，
+    // 那不是我们要的（panic 之后进程大概率就退了，但万一被 catch 住继续跑呢）。
+    st.want = Want::Debounce;
+}
+
+/// panic 现场 flush 的最长等待（v3.0.6）。
+///
+/// 300ms 的由来：正常一次写盘（Argon2id 派生 + AES-GCM + 原子写）在本机是
+/// 几十毫秒量级；300ms 足够覆盖"写盘线程正卡在最后一步"，又不至于让用户
+/// 觉得"点了没反应"（panic 之后本来就要退出）。
+const PANIC_FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// 丢掉排队中的快照，并等写盘线程把手头那份写完。
 ///
 /// 同步 `save()` 之前必须调：否则写盘线程可能在同步写盘**之后**把 200ms 前
@@ -5945,7 +6035,24 @@ pub fn save_to(path: &std::path::Path, cfg: &Config) -> bool {
         crate::win::log("config: 主文件解不开（已锁写），本次不保存 —— 数据原样保留");
         return false;
     }
-    let Ok(s) = serde_json::to_string_pretty(cfg) else {
+    /* ⚠ v3.0.5：这里以前是 `to_string_pretty` —— 给**加密输出**喂 pretty JSON
+     * 是纯浪费，实测同一份配置 pretty 比紧凑多约 1.72× 字节。
+     *
+     * 为什么以前"看起来该 pretty"：早期版本主文件是明文，人会打开看；
+     * v1.4.0 起主文件和备份**全部加密**（见下面那段），磁盘上根本没有人读的
+     * 地方 —— 缩进和换行只是让 AES-GCM 的输入白白变大：
+     *   · 每次保存都要多加密/多写 1.72× 的字节（横条尺寸这类小改动也会存一次）；
+     *   · 每份滚动备份同样变大，而保留策略是"只留最近 10 份"，磁盘占用直接乘上去；
+     *   · 云端上传的字节数也跟着涨。
+     *
+     * ⚠ 兼容性：读回来一律走 `serde_json::from_str::<Config>`（`load` /
+     *   `load_backup_of` / `load_from`），JSON 解析对空白不敏感，
+     *   所以**旧的 pretty 格式文件照样能读**，不需要迁移。下面的
+     *   `旧pretty格式配置仍能读` 测试把这条钉住。
+     *
+     * ⚠ 另一处仍然保留 pretty：`export.rs` 的 `write_plain` —— 那是用户勾了
+     *   「明文导出」时直接写给人看的文件，pretty 有意义，不能一起改。 */
+    let Ok(s) = serde_json::to_string(cfg) else {
         return false;
     };
     /* ══════════════════════════════════════════════════════════════════
@@ -6315,6 +6422,76 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /* ── v3.0.5：写盘改用紧凑 JSON（`to_string_pretty` → `to_string`）──────
+     *
+     * 改的理由是加密输出不需要缩进（实测 pretty 比紧凑多约 1.72× 字节）。
+     * 但这条改动**碰的是持久化格式**，所以必须钉住两件事：
+     *   ① 老用户磁盘上已有的 pretty 格式文件照样能读回来（不写迁移）；
+     *   ② 紧凑与 pretty 两种文本解析出来的 `Config` **完全等价**
+     *      —— 否则"改格式"就变成了"悄悄改了语义"。 */
+
+    /// 老用户磁盘上的 pretty 格式配置必须能正常读回来。
+    ///
+    /// 这条是上面那个改动唯一的真实风险点：万一读端哪里依赖了缩进
+    /// （比如按行处理、或某个 `#[serde]` 特性对空白敏感），升级用户会当场丢配置。
+    /// 读端全部走 `serde_json::from_str::<Config>`，JSON 解析对空白不敏感，
+    /// 这里把结论钉成测试。
+    #[test]
+    fn 旧pretty格式配置仍能读() {
+        let pretty = r#"{
+  "delay_ms": 250,
+  "bar_list": [
+    "百度",
+    "Google"
+  ],
+  "last_engine": "百度",
+  "grid_show_label": false
+}"#;
+        let cfg: Config = serde_json::from_str(pretty).expect("旧 pretty 格式配置必须能读");
+        assert_eq!(cfg.delay_ms, 250, "数值字段不能因为缩进而读丢");
+        assert_eq!(
+            cfg.bar_list,
+            vec!["百度".to_string(), "Google".to_string()],
+            "数组元素与顺序不能因为换行而变"
+        );
+        assert_eq!(cfg.last_engine.as_deref(), Some("百度"));
+        assert!(!cfg.grid_show_label, "显式 false 要读成 false，不能被默认值 true 吃掉");
+    }
+
+    /// 紧凑与 pretty 两种文本必须解析出**同一份**配置。
+    ///
+    /// 写法上刻意**不**比字符串（那只会测"序列化器输出长什么样"），
+    /// 而是各自解析成 `Config` 再整体比 —— 真正要防的是"语义漂移"：
+    /// 比如哪天有人给某个字段加了 `#[serde(flatten)]`，两种格式的解析结果
+    /// 就可能不一致，而那时磁盘上两种格式的文件**同时存在**（老备份 + 新主文件）。
+    #[test]
+    fn 紧凑与pretty解析结果等价() {
+        let mut cfg = Config::default();
+        cfg.delay_ms = 250;
+        cfg.bar_list = vec!["百度".into(), "Google".into()];
+        cfg.last_engine = Some("百度".into());
+        cfg.grid_show_label = false;
+
+        let compact = serde_json::to_string(&cfg).expect("紧凑序列化");
+        let pretty = serde_json::to_string_pretty(&cfg).expect("pretty 序列化");
+
+        // 顺手把"确实变小了"也钉住 —— 改动的目的就是它，回归成 pretty 的话这里会红。
+        assert!(
+            compact.len() < pretty.len(),
+            "紧凑格式必须比 pretty 短（compact={} pretty={}）",
+            compact.len(),
+            pretty.len()
+        );
+
+        let from_compact: Config = serde_json::from_str(&compact).expect("紧凑格式要能读");
+        let from_pretty: Config = serde_json::from_str(&pretty).expect("pretty 格式要能读");
+
+        // Config 没有 PartialEq，退化成"各自再序列化成紧凑串后逐字节比"。
+        let a = serde_json::to_string(&from_compact).expect("回写紧凑");
+        let b = serde_json::to_string(&from_pretty).expect("回写紧凑");
+        assert_eq!(a, b, "两种格式读出来的配置必须完全等价");
+    }
 
     /* ── v3.0.1：`--clean-webview` 的删除边界 ─────────────────────────
      *

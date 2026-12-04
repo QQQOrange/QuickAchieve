@@ -121,7 +121,17 @@ body { display: flex; flex-direction: column; overflow: hidden; }
     background: currentColor;
     opacity: .55;
 }
-.rb-st { flex: none; opacity: .75; }
+/* ⚠ v3.0.5：这里原来是 `opacity: .75`。
+ *
+ * `.rb-st` 是每家引擎状态文字（「排队 / 识别中 / 1.2s / 跳过 / 失败」）。
+ * 75% 的不透明度把文字和背景的对比度一起拉低了：浅色主题下实测只有
+ * 约 3.9:1，**低于 WCAG AA 的 4.5:1**（12px 的小字尤其难读）。
+ * 去掉不透明度后文字回到 `currentColor` 的原色（`--fg` / `--ok` / `--danger`
+ * 各自的完整对比度），读起来明显更清楚。
+ *
+ * ⚠ 为什么不用 `opacity: 1` 之类：直接删掉这一句即可 —— `.rb-st` 上没有别的
+ * 不透明度来源，`opacity` 的初始值就是 1。 */
+.rb-st { flex: none; }
 /* 识别中：转圈（只动 transform，不掉帧） */
 .rb-chip.st-running {
     color: var(--accent, #2563EB);
@@ -140,12 +150,20 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 }
 @keyframes rb-spin { to { transform: rotate(360deg); } }
 .rb-chip.st-done {
-    color: #16A34A;
-    border-color: color-mix(in srgb, #16A34A 40%, transparent);
+    /* ⚠ v3.0.5：原来写死 `#16A34A`。
+     *
+     * 语义色在仓库里有**三套绿**（`#16A34A` / `#2E9E4F` / `#52BE71`）、
+     * **三套红**（`#DC2626` / `#E5484D` / `#FF6B5E`）：`#16A34A` 只在这一页用，
+     * 其它窗口走 `theme.css` 的 `--ok` / `--danger`（暗色 #52BE71 / #FF6B5E，
+     * 亮色 #2E9E4F / #E5484D）。结果是同一个"成功"在暗色主题下这一页偏暗、
+     * 其它页偏亮，用户切主题时能看出色差。
+     * 改成跟随 `--ok` / `--danger`（`theme.css` 三档主题都定义了它们）。 */
+    color: var(--ok);
+    border-color: color-mix(in srgb, var(--ok) 40%, transparent);
 }
 .rb-chip.st-failed {
-    color: #DC2626;
-    border-color: color-mix(in srgb, #DC2626 40%, transparent);
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 40%, transparent);
 }
 .rb-chip.st-skip {
     color: var(--fg-dim);

@@ -118,20 +118,29 @@ pub(crate) fn apply_one_setting(cfg: &mut crate::config::Config, key: &str, valu
                 }
             }
         }
+        /* ⚠ v3.0.5：`autoStart` 的**副作用被搬出这个函数**了。
+         *
+         * 以前这里在 `apply_one_setting` 内部直接调 `autostart::apply()` ——
+         * 而这个函数是被 `set_setting` / `set_settings` **攥着 `cfg.lock()`
+         * 调用**的。`autostart::apply` 要写注册表、可能要建/删计划任务
+         * （`schtasks`，几百毫秒起，Explorer 卡住时更久），这段时间**全局
+         * 配置锁一直被占着**：同刻的 `broadcast` / `cfg_with` / 钩子线程的
+         * 窄读全部排队，设置页每敲一个键都卡一下。
+         *
+         * 现在这里只做"改内存里的 `cfg.auto_start`"（纯赋值，零 I/O），
+         * 真正的 `autostart::apply` 由调用方在**放掉锁之后**调
+         * `apply_autostart_side_effect`（见 main.rs 的 `set_setting` /
+         * `set_settings`）。`apply_one_setting` 依旧返回 `Ok`，
+         * 语义（"这个键被接受了"）完全没变。
+         *
+         * ⚠ 顺序变化：以前是"先写注册表 → 再改 cfg → 再落盘"，
+         * 现在是"先改 cfg → 落盘 → 再写注册表"。落盘的是用户意图
+         * （`auto_start`），注册表是它的实现，两者最终一致；
+         * 万一写注册表失败，`autostart::apply` 本来就会读回校验并把
+         * 真实状态塞进 `autoStartState` 广播出去（见 v2.23.117 的说明），
+         * 用户照样看得到"未生效：…"。 */
         "autoStart" => {
-            let on = value.as_bool().unwrap_or(false);
-            cfg.auto_start = on;
-            /* v2.23.117：**写完要校验**，而且把结果留在缓存里。
-             *
-             * 旧实现只调 `win::set_autostart(on)` 就完事：注册表写失败
-             * （组策略 / 安全软件 / 键被删）也照样返回，设置页一直显示"开"，
-             * 用户下次开机才发现没生效。现在 apply() 会读回校验，并在
-             * 失败时把原因写进日志；设置页下一次广播会拿到真实状态
-             * （`autoStartState`），显示成"未生效：…"。 */
-            let st = crate::autostart::apply(on, crate::autostart_wants_elevate_for(cfg));
-            if on && !st.active {
-                crate::win::log(&format!("autostart: 打开后仍未生效 — {}", st.summary()));
-            }
+            cfg.auto_start = value.as_bool().unwrap_or(false);
         }
         "iconSize" => {
             cfg.icon_size = value.as_u64().unwrap_or(30).clamp(14, 96) as u32;
@@ -444,6 +453,39 @@ pub(crate) fn apply_one_setting(cfg: &mut crate::config::Config, key: &str, valu
         _ => return Err(format!("未知设置键：{key}")),
     }
     Ok(())
+}
+
+/// `autoStart` 这个键的**锁外副作用**（v3.0.5 从 `apply_one_setting` 里拆出来）。
+///
+/// # 为什么拆
+///
+/// `apply_one_setting` 是被 `set_setting` / `set_settings` **攥着 `cfg.lock()`**
+/// 调用的。而开机自启的真正落地要写注册表、可能还要建/删计划任务
+/// （`schtasks /create`，几百毫秒起；Explorer 或任务计划服务卡住时更久）。
+/// 这段 I/O 待在全局配置锁里，意味着：
+///
+///   · 设置页每敲一个键，后台线程的 `cfg_with` 窄读都在排队；
+///   · `broadcast()`（12 个窗口）拿不到锁，界面上的状态跟着滞后；
+///   · 最坏情况下钩子线程的取词流程被卡在读配置那一步，用户划词没反应。
+///
+/// 所以把"改内存"和"落系统"分成两步：前者留在锁内（`apply_one_setting`），
+/// 后者由调用方在**放掉锁之后**调本函数。
+///
+/// # 参数
+///
+/// `wants_elevate` 必须在锁内算好传进来（`autostart_wants_elevate_for(&cfg)`），
+/// 因为它要读 `cfg.auto_elevate`；放锁之后再去 `cfg_snapshot()` 就等于把
+/// 整份配置（收藏夹里可能塞了几 MB 的图）再克隆一遍。
+///
+/// # 行为不变
+///
+/// v2.23.117 定下的"写完要校验、失败要留日志"照旧：设置页下一次广播会拿到
+/// 真实的 `autoStartState`，显示成"未生效：…"。
+pub(crate) fn apply_autostart_side_effect(on: bool, wants_elevate: bool) {
+    let st = crate::autostart::apply(on, wants_elevate);
+    if on && !st.active {
+        crate::win::log(&format!("autostart: 打开后仍未生效 — {}", st.summary()));
+    }
 }
 
 pub(crate) fn apply_view(v: &Value, cfg: &mut crate::config::Config) {

@@ -3,7 +3,7 @@ members = ["qa-macros"]
 
 [package]
 name = "quick-achieve"
-version = "3.0.4"
+version = "3.0.5"
 edition = "2021"
 description = "Quick Achieve 原生宿主（wry + tao 取代 Tauri 运行时）"
 
@@ -79,6 +79,12 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    # ⚠ v3.0.5：微信 OCR 的 `mmmojo_64.dll` 加载前要过一遍 Authenticode 验签
+    # （见 `src/wechat_ocr.rs` 的 `verify_signed`）。
+    # `WinVerifyTrust` / `WINTRUST_DATA` 住在 `Win32::Security::WinTrust` 模块里，
+    # 而那个模块由**单独的** feature 门控（`Win32_Security_Cryptography` 只管
+    # `WINTRUST_DATA` 这个结构体本身，不放行模块）—— 不加这一条编译不过。
+    "Win32_Security_WinTrust",
     "Foundation",
     "Foundation_Collections",
     "Media_Ocr",

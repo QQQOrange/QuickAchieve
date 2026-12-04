@@ -338,6 +338,14 @@ impl Ctx {
     pub fn app(&self) -> &AppHandle {
         &self.app
     }
+    /// **谁在调这条命令**（窗口 label）。
+    ///
+    /// ⚠ v3.0.5：给 `get_config` 这类"要按调用方裁剪返回值"的命令用。
+    /// 以前命令只能拿到 `AppHandle`（不含 label），于是配置视图只能一视同仁地
+    /// 把凭据发给所有窗口；现在 `qa-macros` 认得 `Ctx` 参数（见 `is_ctx`）。
+    pub fn label(&self) -> &str {
+        &self.label
+    }
     pub fn window(&self) -> WebviewWindow {
         WebviewWindow {
             app: self.app.clone(),
@@ -374,7 +382,7 @@ pub fn block_on<F: Future>(f: F) -> F::Output {
 /// 启动期追踪：GUI 子系统下 stdout/stderr 可能拿不到，所以直接写文件。
 pub fn trace(msg: &str) {
     // 默认不写文件：只有排查时设 QS_TRACE=1 才落盘，免得正式使用留垃圾。
-    if std::env::var("QS_TRACE").map(|v| v != "1").unwrap_or(true) {
+    if !crate::win::test_escape_flag("QS_TRACE") {
         return;
     }
     use std::io::Write;
@@ -681,6 +689,44 @@ impl WebviewWindow {
         Ok(())
     }
 
+    /// 开始拖动这个窗口（无边框窗口的"标题栏"）。
+    ///
+    /// ⚠ v3.0.5：以前前端 `getCurrentWindow().startDragging()` 调的是
+    /// `__qs_window_op` 命令，而**那条命令在 Rust 侧根本没有实现** ——
+    /// 锁屏窗（`ui/lock.html`）和更新窗（`ui/update.html`）都是无边框的，
+    /// 于是这两个窗口**拖不动**，用户只能对着一条不会动的边发愣。
+    ///
+    /// 实现上交给 tao 的 `drag_window()`：它内部就是
+    /// `ReleaseCapture()` + `PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION)`，
+    /// 也就是主理人要求的那一对消息。**故意不自己发这两个消息**：tao 还会顺手
+    /// 把内部 `window_state.dragging` 置位，等 `WM_EXITSIZEMOVE` 到来时补发一条
+    /// `WM_LBUTTONUP` —— 少了这一步，WebView2 会以为左键一直按着，拖完之后
+    /// 页面里会留下"幽灵选中"和点不动的控件。
+    ///
+    /// 必须在**主线程**上做（`act` 已经保证了：不在主线程就投递过去）。
+    pub fn start_dragging(&self) -> Result<()> {
+        self.act(|slot| {
+            if let Some(w) = slot.window.as_ref() {
+                let _ = w.drag_window();
+            }
+        });
+        Ok(())
+    }
+
+    /// 置顶 / 取消置顶。
+    ///
+    /// ⚠ v3.0.5：`__qs_window_op` 补实现时一起加的（前端目前没有任何调用点，
+    /// 但 bridge.js 的 `winProxy()` 早就把 `setAlwaysOnTop` 暴露出去了，
+    /// 与其留一个"调了必报错"的假接口，不如接上真实现）。
+    pub fn set_always_on_top(&self, on: bool) -> Result<()> {
+        self.act(move |slot| {
+            if let Some(w) = slot.window.as_ref() {
+                w.set_always_on_top(on);
+            }
+        });
+        Ok(())
+    }
+
     /// 关窗。
     ///
     /// # ⚠ v2.23.11：**编程式关窗也要走一遍关窗事件**
@@ -897,13 +943,36 @@ impl Manager for WebviewWindow {
 
 fn dispatch_emit<S: Serialize + Clone>(label: Option<String>, event: &str, payload: &S) {
     let json = serde_json::to_string(payload).unwrap_or_else(|_| "null".into());
+    dispatch_emit_json(label, event, &json);
+}
+
+/// `dispatch_emit` 的**已序列化**版本。
+///
+/// ⚠ v3.0.5：配置广播（`main.rs::broadcast`）要发给 12 个窗口，而
+/// `dispatch_emit` 每次都重新 `serde_json::to_string` 一遍 —— 一份带
+/// `dirIcons`（最多 6 MB data URL）的配置就是 12 次 6 MB 的序列化 + 12 份
+/// 独立字符串。`evaluate_script` 那头再各自把 MB 级 JSON 当 JS 源码交给 V8 解析。
+///
+/// 同一个 payload 发给多个窗口时，序列化只需要做**一次**。调用方自己
+/// `serde_json::to_string` 好之后走这里，12 个窗口共享同一份字符串（`js`
+/// 本身也只在 `format!` 时拼一次 event 名）。
+///
+/// ⚠ 语义与 `dispatch_emit` 完全一致：`label` 为 `None` 表示广播到所有窗口。
+pub fn dispatch_emit_json(label: Option<String>, event: &str, json: &str) {
     let js = format!(
         "window.__qsEmit && window.__qsEmit({}, {});",
         serde_json::to_string(event).unwrap_or_else(|_| "\"\"".into()),
         json
     );
-    global()
-        .proxy_send(HostEvent::Eval { label, js });
+    global().proxy_send(HostEvent::Eval { label, js });
+}
+
+/// 把一份**已经序列化好**的 JSON 事件发给某个窗口（配置广播专用）。
+///
+/// 与 `Emitter::emit_to` 的区别只有一处：不做序列化。`broadcast()` 靠它把
+/// 「一次序列化」的结果喂给 12 个窗口（见 `dispatch_emit_json` 的注释）。
+pub fn emit_json_to(label: &str, event: &str, json: &str) {
+    dispatch_emit_json(Some(label.to_string()), event, json);
 }
 
 impl Global {
@@ -1147,6 +1216,18 @@ impl WebviewWindowBuilder {
         let window = wb.build(target).map_err(Error::from)?;
 
         let init = BRIDGE_JS.replace("__QS_LABEL__", &self.label);
+        /* ⚠ v3.0.5：把真实版本号也注入 bridge.js（与 `__QS_LABEL__` 同一机制）。
+         *
+         * `bridge.js` 里 `app.version()` 以前硬编码返回 `'2.0.0'`，而本程序早就
+         * 是 3.0.x 了 —— 任何"照 Tauri API 写"的页面调它都会拿到一个假版本
+         * （关于页 / 更新页要是用它做版本比对，会把"已是最新版"判成"有新版"）。
+         * 现在用 `config::VERSION`（= `CARGO_PKG_VERSION`）替换占位符，
+         * 版本号只会在 `Cargo.toml` 里出现一次，不会再漂。
+         *
+         * ⚠ 当前前端**零调用点**（全仓 grep `app.version()` / `getVersion` 均无
+         * 命中），所以这次改动没有任何行为影响 —— 纯粹是"别留一个会骗人的假
+         * 版本号在那儿"。 */
+        let init = init.replace("__QS_VERSION__", crate::config::VERSION);
         /* v2.23.118：**所有窗口共用一个自定义 WebView2 数据目录**。
          *
          * 以前不传 context，WebView2 就用默认位置 `<exe>.WebView2` —— exe 旁边
@@ -1665,10 +1746,24 @@ fn serve(req: wry::http::Request<Vec<u8>>) -> wry::http::Response<std::borrow::C
      *    v3.0.3：body 从 `Cow::Owned(bytes.clone())` 改成 `Cow::Borrowed(bytes)` ——
      *    内嵌表是 `&'static HashMap<String, Vec<u8>>`，原来每请求一次就把整份
      *    文件拷一遍（打开一次设置页 ≈ 1.35MB 的分配 + memcpy）。 */
+    /* ⚠ v3.0.5：**删掉了 `Access-Control-Allow-Origin: *`**。
+     *
+     * 这个头以前两条响应路径都带，理由大概是"保险起见别被 CORS 挡住"。
+     * 但它是一个**错误的默认值**：
+     *   · `serve()` 只服务 `qs://` 自定义协议，页面自己就在这个源上，
+     *     同源请求根本不需要 CORS 头 —— 加了没有任何收益；
+     *   · 反过来，谁将来往 `serve()` 里加一条"返回用户数据"的路径
+     *     （比如读配置、读日志、读剪贴板历史），`*` 会让**任何**网页都能
+     *     跨域把那份数据读走 —— 一个头就把新功能变成泄漏点。
+     * 现在 CSP 严格 + `is_safe_rel` 路径穿越防护完备，所以当前**不可利用**；
+     * 但"不可利用"靠的是别的防线还在，而不是这个头本身是对的。
+     *
+     * ⚠ 删之前已核对：前端所有 `fetch`（`ui/bar.js:6804` / `ui/settings.js:221`
+     *   / `ui/settings.js:12103`）都是相对路径的同源请求，`new Image()` 用的
+     *   是 data URL —— 没有任何跨源场景依赖它。 */
     if let Some(bytes) = embedded_ui().get(rel) {
         return wry::http::Response::builder()
             .header("Content-Type", mime_of(&path))
-            .header("Access-Control-Allow-Origin", "*")
             .header("Cache-Control", UI_CACHE_IMMUTABLE)
             .header("Content-Security-Policy", ui_csp())
             .body(Cow::Borrowed(bytes.as_slice()))
@@ -1680,7 +1775,6 @@ fn serve(req: wry::http::Request<Vec<u8>>) -> wry::http::Response<std::borrow::C
     match std::fs::read(&file) {
         Ok(bytes) => wry::http::Response::builder()
             .header("Content-Type", mime_of(&path))
-            .header("Access-Control-Allow-Origin", "*")
             .header("Cache-Control", UI_CACHE_NO_STORE)
             .header("Content-Security-Policy", ui_csp())
             .body(Cow::Owned(bytes))
@@ -2476,6 +2570,14 @@ impl Builder {
             crate::win::log(&msg);
             // panic 时进程可能马上 abort，再补一条同步落盘（最多多花几毫秒）
             crate::win::log_sync(&msg);
+            /* v3.0.6：panic 现场补一次 flush（主线程的 hook 也补了同一条）。
+             *
+             * `save_deferred()` 有 200ms 去抖窗口 —— 用户刚点完设置就 panic，
+             * 那份改动就永远丢了。用 `flush_saves_for_panic()` 而不是
+             * `flush_saves()`：后者会阻塞在 `SLOT` 锁上并无限等写盘线程，
+             * 而 panic 可能就发生在攥着那把锁的帧里 → 永久死锁。
+             * 详见 `config.rs::flush_saves_for_panic` 的注释。 */
+            crate::config::flush_saves_for_panic();
         }));
         trace("run: enter");
         let mut map: HashMap<&'static str, (Invoker, bool)> = HashMap::new();

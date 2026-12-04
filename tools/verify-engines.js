@@ -34,6 +34,40 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * ⚠ v3.0.5：仓库里**不得**存在手工提交的 `ui/data/engines.json.gz`。
+ *
+ * # 为什么
+ *
+ * `src/engines.rs` 用 `include_bytes!` 嵌的是 gzip 压缩后的引擎表。以前这个
+ * `.gz` 是**手工提交**在 `ui/data/` 里的，于是引擎表有了两个真相源：
+ *
+ *   · `engines.json`  —— 前端 `bar.js` / `settings.js` 读（`iconFile` 那份）
+ *   · `engines.json.gz` —— Rust 侧读（URL / 分类 / AI 判定那份）
+ *
+ * 两个文件必然漂移，而且已经漂移过：json 里 Apache Issues 的地址被写成了
+ * `.../secure/QuickAchieve.jspa`（本软件名被替换进了 URL），gz 里才是对的
+ * `.../secure/QuickSearch.jspa` —— 前端按 json 拼出来的链接是 404，
+ * Rust 侧却正常。同一份数据、两个答案，用户看到的是"点了没反应"。
+ *
+ * 现在 `.gz` 由 `build.rs` 从 `engines.json` 现压到 `OUT_DIR`
+ * （见 `build.rs::build_engines_gz` / `BUNDLE_EXCLUDE`），仓库里只留
+ * `engines.json` 一份。这条断言守的就是"别再手工提交一份进来"。
+ *
+ * ⚠ 放在发网络请求**之前**：这种结构性问题不该等 777 个引擎跑完才报。
+ */
+function assertNoCommittedGz() {
+    const gz = path.join(ROOT, 'ui', 'data', 'engines.json.gz');
+    if (fs.existsSync(gz)) {
+        console.error('[FAIL] 仓库里存在手工提交的 ui/data/engines.json.gz');
+        console.error('       它现在是 build.rs 的构建期产物（OUT_DIR），');
+        console.error('       手工提交会让引擎表重新变成两个真相源并再次漂移。');
+        console.error('       处理：git rm --cached ui/data/engines.json.gz && 删掉工作区里的那份。');
+        process.exit(1);
+    }
+    console.log('[OK] 仓库里没有手工提交的 engines.json.gz（由 build.rs 生成）');
+}
+
 /** 模拟 Rust 侧的 encode_query：空格用 %20，其余非 unreserved 字符全百分号编码 */
 function encodeQuery(s) {
     let out = '';
@@ -95,6 +129,7 @@ async function pool(items, n, fn) {
 }
 
 (async () => {
+    assertNoCommittedGz();
     const data = JSON.parse(fs.readFileSync(ENGINES, 'utf8'));
     const list = [];
     const seen = new Set();

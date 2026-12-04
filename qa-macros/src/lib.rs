@@ -25,6 +25,25 @@ fn is_app_handle(ty: &Type) -> bool {
     false
 }
 
+/// 参数类型是不是 `crate::t::Ctx`（命令的调用上下文）。
+///
+/// ⚠ v3.0.5 新增。以前只有 `AppHandle` 是特殊注入的，命令**拿不到"是谁在调我"**
+/// —— 于是 `get_config` 只能把整份配置（含 OCR Key / WebDAV 密码 / GitHub 令牌
+/// / 备份密码）原样吐给**任何一个**窗口。配置广播（`broadcast`）已经改成按窗口
+/// 脱敏了，但前端每个页面开机都会自己 `invoke('get_config')` 再要一份，
+/// 那条路不堵上就等于白改。
+///
+/// 有了 `Ctx` 之后 `get_config` 能读 `ctx.label()`，按调用方决定给不给真凭据。
+/// 与 `AppHandle` 一样走"从上下文取"，不参与 JSON 反序列化。
+fn is_ctx(ty: &Type) -> bool {
+    if let Type::Path(tp) = ty {
+        if let Some(last) = tp.path.segments.last() {
+            return last.ident == "Ctx";
+        }
+    }
+    false
+}
+
 /// 返回值是不是 `Result<_, _>`
 fn is_result(rt: &ReturnType) -> bool {
     if let ReturnType::Type(_, ty) = rt {
@@ -73,6 +92,12 @@ pub fn command(_attr: TokenStream, item: TokenStream) -> TokenStream {
         if is_app_handle(ty) {
             prelude.push(quote! {
                 let #ident: #ty = __ctx.app().clone();
+            });
+        } else if is_ctx(ty) {
+            // ⚠ v3.0.5：`Ctx` 本身是 Clone（内部只有 AppHandle + label 两个字段），
+            // 直接克隆一份给命令用，命令拿 `ctx.label()` 就能知道是谁在调。
+            prelude.push(quote! {
+                let #ident: #ty = __ctx.clone();
             });
         } else {
             let camel = to_camel(&key);

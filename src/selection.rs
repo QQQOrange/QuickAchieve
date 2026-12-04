@@ -63,7 +63,8 @@ const SEL_READ_WINDOW_MS: [u64; 3] = [1500, 800, 800];
 pub(crate) fn capture_selection(target_pid: u32, target_hwnd: Option<HWND>) -> Option<String> {
     // 仅测试用（和 QS_ALLOW_INJECTED / QS_SKIP_SENDINPUT 同一类逃生口）：
     // 跳过全部复制通道、直接按“取不到词”处理，用来单独验证兜底表现。
-    if std::env::var("QS_FORCE_OCR").map(|v| v == "1").unwrap_or(false) {
+    // ⚠ v3.0.5：收进 `win::test_escape_flag` 的门 —— **release 构建下失效**。
+    if crate::win::test_escape_flag("QS_FORCE_OCR") {
         win::log("capture: QS_FORCE_OCR=1 —— 跳过复制通道（只用于验证取不到词的表现）");
         return None;
     }
@@ -156,9 +157,8 @@ pub(crate) fn capture_selection(target_pid: u32, target_hwnd: Option<HWND>) -> O
         // 仅测试用的逃生口（和 QS_ALLOW_INJECTED / QS_INSTANCE_TAG 同一类）：
         // 跳过 SendInput 那一轮，直接从「窗口消息」通道开始 —— 用来单独验证
         // 新加的通道本身能不能取到词，正式启动不会带上。
-        let skip_sendinput = std::env::var("QS_SKIP_SENDINPUT")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+        // ⚠ v3.0.5：收进 `win::test_escape_flag` 的门 —— **release 构建下失效**。
+        let skip_sendinput = crate::win::test_escape_flag("QS_SKIP_SENDINPUT");
         let copy_round = if skip_sendinput { 0 } else { 1 };
         if pre_send_seq.is_none() {
             pre_send_seq = Some(clip::seq());
@@ -190,10 +190,13 @@ pub(crate) fn capture_selection(target_pid: u32, target_hwnd: Option<HWND>) -> O
              * （`changed=false`），其它程序有 SendInput / WM_COPY 就够了。
              * v2.23.121 起选区不再做屏幕识别，这条通道本就没有兜底作用，
              * 丢掉它不影响取词。
-             * 排障时可以用 QS_ALLOW_KEYMSG=1 临时打开。 */
-            let allowed = std::env::var("QS_ALLOW_KEYMSG")
-                .map(|v| v == "1")
-                .unwrap_or(false);
+             * 排障时可以用 QS_ALLOW_KEYMSG=1 临时打开。
+             *
+             * ⚠ v3.0.5：收进 `win::test_escape_flag` 的门 —— **release 构建下
+             *   失效**。这条通道会往用户焦点窗口直接投 `WM_KEYDOWN(VK_C)`，
+             *   attach 失败时用户输入框里会凭空多出一个字母 c；正式版不该留
+             *   一个"谁设个环境变量就能打开"的入口。 */ 
+            let allowed = crate::win::test_escape_flag("QS_ALLOW_KEYMSG");
             if allowed {
                 let ok = win::post_ctrl_c_to_focus();
                 format!("按键消息{}", if ok { "" } else { "(投递失败)" })

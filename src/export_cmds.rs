@@ -433,7 +433,16 @@ fn export_config(app: AppHandle) {
             win::log("export_config: cancelled");
             return;
         };
-        let text = match serde_json::to_string_pretty(&config_view()) {
+        /* ⚠ v3.0.5：`to_string_pretty` → `to_string`。
+         *
+         * 这份文本紧接着就被 `crypto::seal` 加密（下面那段），写出去的是密文信封 ——
+         * 没有任何人会看到里面的缩进。pretty 只是让加密输入白白多约 1.72× 字节，
+         * 用户导出一次就多写一份更大的文件（里面还全是 OCR Key / WebDAV 密码 /
+         * 收藏内容，属于"越少落盘越好"的那类数据）。
+         *
+         * ⚠ 兼容性：导入端 `serde_json::from_str` 对空白不敏感，
+         *   用户手里已有的 pretty 格式导出文件照样能导入。 */
+        let text = match serde_json::to_string(&config_view()) {
             Ok(s) => s,
             Err(e) => {
                 win::log(&format!("export_config serialize failed: {e}"));

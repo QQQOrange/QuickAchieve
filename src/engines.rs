@@ -38,11 +38,23 @@ use crate::config;
 /// 原文 223KB，直接 `include_str!` 会原样躺进 exe 的 .rdata；gzip 后约 30KB，
 /// 首次访问解压一次即可（flate2 本来就在依赖树里，是抠图那条线用的）。
 /// 换架构时体积预算卡得紧，这是最不伤功能的一刀。
+///
+/// ⚠ v3.0.5：这份 `.gz` **不再在仓库里**，改由 `build.rs` 从
+/// `ui/data/engines.json` 现压到 `OUT_DIR`（见 `build.rs::build_engines_gz`）。
+///
+/// 以前它是手工提交的产物，于是引擎表有两个真相源（json 一份、gz 一份），
+/// 而且已经漂移过：json 里 Apache Issues 的地址被写成了
+/// `.../secure/QuickAchieve.jspa`（本软件名被替换进了 URL），gz 里才是对的
+/// `.../secure/QuickSearch.jspa` —— 前端按 json 拼出的链接是 404，Rust 侧却正常。
+/// 现在只有 `engines.json` 一份，两边永远一致。
+///
+/// ⚠ 别为了省掉构建期压缩而改回 `include_str!("../ui/data/engines.json")`：
+/// 那样 exe 的 `.rdata` 会涨约 190 KB。
 fn raw_json() -> &'static str {
     static RAW: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     RAW.get_or_init(|| {
         use std::io::Read;
-        static GZ: &[u8] = include_bytes!("../ui/data/engines.json.gz");
+        static GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/engines.json.gz"));
         let mut d = flate2::read::GzDecoder::new(GZ);
         let mut s = String::new();
         let _ = d.read_to_string(&mut s);
@@ -717,6 +729,59 @@ mod tests {
             let one = builtin.iter().next().unwrap();
             assert!(is_ai_engine_in(&c, one));
         }
+    }
+
+    /// v3.0.5：内置引擎表里**不许出现本软件的名字**。
+    ///
+    /// # 事故背景
+    ///
+    /// 上一轮审查实测：`ui/data/engines.json` 里 Apache Issues 的地址被写成
+    /// `https://issues.apache.org/jira/secure/QuickAchieve.jspa?searchString=%s`
+    /// —— 正确的路径是 `QuickSearch.jspa`，`QuickAchieve` 是本软件名，
+    /// 显然是哪次批量替换误伤。而当时 `engines.json.gz`（Rust 侧真正读的那份）
+    /// 里是对的，于是**同一个引擎两个答案**：前端按 json 拼出来是 404，
+    /// Rust 侧正常。
+    ///
+    /// # 这条测试守什么
+    ///
+    /// ① 具体的那个地址必须还是 `QuickSearch.jspa`；
+    /// ② 更一般地：任何引擎 URL 里都不该出现 `QuickAchieve`
+    ///   （批量替换误伤是这一整类问题，不只是这一条地址）。
+    ///
+    /// ⚠ 这条测试读的是 `raw_json()`，也就是 **build.rs 从
+    /// `ui/data/engines.json` 现压出来的 gz**（v3.0.5 起仓库里不再有手工
+    /// 提交的那份）。所以它同时钉住了"两个真相源已合一"这件事 ——
+    /// 哪天有人把 `.gz` 手工提交回来，`tools/verify-engines.js` 会先报。
+    #[test]
+    fn 内置引擎地址里不出现本软件名() {
+        let raw = raw_json();
+        assert!(!raw.is_empty(), "引擎表解压后不该是空的");
+        let v: Value = serde_json::from_str(raw).expect("引擎表必须是合法 JSON");
+        let cats = v.get("categories").and_then(|x| x.as_array()).expect("要有 categories");
+        let mut seen = 0usize;
+        for c in cats {
+            let Some(list) = c.get("engines").and_then(|x| x.as_array()) else {
+                continue;
+            };
+            for e in list {
+                let Some(url) = e.get("url").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                seen += 1;
+                assert!(
+                    !url.to_ascii_lowercase().contains("quickachieve"),
+                    "引擎地址里混进了本软件名（批量替换误伤）：{url}"
+                );
+            }
+        }
+        assert!(seen > 700, "引擎表应该有 700+ 条，实际只数到 {seen} 条");
+        /* 具体那一条：Apache Issues 必须走 QuickSearch.jspa。 */
+        let apache = engines().get("Apache Issues").expect("Apache Issues 应在内置表里");
+        assert!(
+            apache.url.contains("QuickSearch.jspa"),
+            "Apache Issues 的地址应是 QuickSearch.jspa，实际是 {}",
+            apache.url
+        );
     }
 
     #[test]

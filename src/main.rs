@@ -1035,7 +1035,7 @@ fn layout_bar(
      * 自动取色（`autotheme`）仍然会抓屏 —— 那是判断壁纸明暗用的，跟这里是
      * 两条独立的路径，它抓完就扔。 */
 
-    if std::env::var("QS_STATIC_POS").map(|v| v == "1").unwrap_or(false) {
+    if win::test_escape_flag("QS_STATIC_POS") {
         wx = 200;
         wy = 300;
     }
@@ -3626,6 +3626,111 @@ fn __probe_copy_trigger(copy: Option<String>) -> u32 {
     before
 }
 
+/* ================================================================== */
+/* 窗口操作（v3.0.5：补上 bridge.js 早就声明、却零实现的那条命令）      */
+/* ================================================================== */
+
+/// `bridge.js::winProxy()` 的后端落点。
+///
+/// # 为什么必须补（v3.0.5）
+///
+/// `src/bridge.js` 从第一天起就把 `getCurrentWindow()` 的每个方法都转发到
+/// `invoke('__qs_window_op', { label, op, arg })`，而**这条命令在 Rust 侧从来
+/// 没有被实现过** —— 命令表里查不到，前端拿到的永远是 `未知命令
+/// __qs_window_op`。后果不是"某个高级接口不可用"，而是两个无边框窗口
+/// **根本拖不动**：
+///
+///   · `ui/lock.html:210`（锁屏窗）
+///   · `ui/update.html:328`（更新窗）
+///
+/// 两处都是 `mousedown` 里 `try { …startDragging() } catch (_) {}` ——
+/// 那个 `catch` 把"命令不存在"整个吞掉了，所以界面上既不报错也不动，
+/// 用户只会觉得"这个窗口怎么拖不了"。
+///
+/// # label 为什么要校验
+///
+/// `label` 是**前端自己填的字符串**（`bridge.js` 里 `LABEL = '__QS_LABEL__'`，
+/// 构建期替换）。虽然本进程里能填的 label 也就那 13 个，但一条命令收到的
+/// 是任意字符串，不能拿它直接去查窗口表之外的东西。这里的规则是：
+///
+///   · 只认**本进程当前确实存在**的窗口（`Manager::get_webview_window` 查
+///     `labels` 表，查不到就是 `None`）—— 不存在一律报错，不做任何猜测；
+///   · 找不到 `APP`（单测 / 探针环境）同样报错，绝不静默成功。
+///
+/// 这样即使某个页面被篡改、传了奇怪的值，也只能操作本进程自己的窗口，
+/// 碰不到别的进程的 HWND。
+///
+/// # 各个 op
+///
+/// 全部转发到 `crate::t::WebviewWindow` 上**已经存在**的方法，不新增语义。
+/// `startDragging` 是这次唯一真正新增的行为（见 `t.rs::start_dragging`）。
+/// `setSize` 前端没有调用点（`bridge.js` 里是空实现），这里明确返回"不支持"
+/// 而不是假装成功 —— 静默 no-op 正是这次要修的那类问题。
+#[crate::t::command]
+fn __qs_window_op(label: String, op: String, arg: Value) -> Result<Value, String> {
+    use crate::t::Manager;
+    let Some(w) = crate::APP.get().and_then(|a| a.get_webview_window(&label)) else {
+        return Err(format!("窗口「{label}」不存在或已关闭"));
+    };
+    match op.as_str() {
+        /* 无边框窗口的拖动 —— 锁屏窗 / 更新窗靠它才能挪位置。 */
+        "startDragging" => {
+            w.start_dragging().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "show" => {
+            w.show().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "hide" => {
+            w.hide().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        /* `close` 会先派发 CloseRequested / Destroyed 再拆窗（见 t.rs 的说明），
+         * 所以业务挂在关窗事件上的清场逻辑照常会跑。 */
+        "close" => {
+            w.close().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "destroy" => {
+            w.destroy().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "setFocus" => {
+            w.set_focus().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "minimize" => {
+            w.minimize().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "unminimize" => {
+            w.unminimize().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "setAlwaysOnTop" => {
+            let on = arg.as_bool().ok_or("setAlwaysOnTop 需要布尔参数")?;
+            w.set_always_on_top(on).map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "setTitle" => {
+            let t = arg.as_str().ok_or("setTitle 需要字符串参数")?;
+            w.set_title(t).map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "isVisible" => Ok(Value::Bool(w.is_visible().unwrap_or(false))),
+        "innerSize" => {
+            let s = w.inner_size().map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({ "width": s.width, "height": s.height }))
+        }
+        "scaleFactor" => Ok(serde_json::json!(w.scale_factor().unwrap_or(1.0))),
+        /* `bridge.js` 里 `setSize` 是空实现（前端零调用点），这里明确拒绝：
+         * 与其静默成功骗前端"改过尺寸了"，不如让它知道这条路没通。 */
+        "setSize" => Err("setSize 尚未支持（前端无调用点）".to_string()),
+        other => Err(format!("未知的窗口操作：{other}")),
+    }
+}
+
 
 
 
@@ -4031,11 +4136,46 @@ fn binwatch_tick() -> bool {
     true
 }
 fn spawn_detector() {
-    let (tx, rx) = std::sync::mpsc::channel::<Ev>();
+    /* ⚠ v3.0.5：有界 channel（容量 256）。
+     *
+     * 以前是 `mpsc::channel()`（无界），消费线程被取词流程拖住时队列无上限
+     * 增长，而钩子回调里那条 `tx.send()` 跑在系统输入关键路径上 —— 堆到后面
+     * 抢锁 + 分配节点的开销会撞 300ms 的 `LowLevelHooksTimeout`，钩子被系统
+     * **静默摘掉**。现在满了就 `try_send` 丢弃并计数（见 `hook.rs` 文件头）。 */
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Ev>(hook::CHANNEL_CAP);
+    /* v3.0.6：`Down` / `Up` 走独立的**无界**通道（见 `hook::TX_CRIT` 的注释）。
+     *
+     * 为什么必须分开：v3.0.5 那条有界通道满了会 `try_send` 丢弃，而丢一条
+     * `Down` 或 `Up` 的后果是**整次划词静默失效**（`Up` 丢了 → `down` 永远
+     * 不被 `take()`；`Down` 丢了 → 紧接着的 `Up` 走 `moved_far = false`），
+     * 而且那次丢弃连日志都不会有（记账写在 `Ev::Down` 分支里）。消费线程被
+     * 取词流程拖住时，按住 Ctrl 的自动重复会把 256 条队列灌满，鼠标手势就被
+     * 键盘事件挤掉了。
+     *
+     * 钩子往无界通道里 `send` **永不阻塞**（满足"钩子回调绝不能阻塞"）；
+     * 再由下面这条**转发线程**用**阻塞** `send` 送进主通道 —— 它不是钩子回调，
+     * 阻塞完全安全，于是 `Down` / `Up` 一条都不会丢。
+     *
+     * 顺序：转发线程是单条 FIFO，`Down` → `Up` 的先后严格保持。 */
+    let (tx_crit, rx_crit) = std::sync::mpsc::channel::<Ev>();
+    {
+        let tx_fwd = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("qs-hooks-crit".into())
+            .spawn(move || {
+                while let Ok(e) = rx_crit.recv() {
+                    // 阻塞 send：主通道满了就等消费线程腾位置，绝不丢。
+                    // `Err` = 消费线程已退出（进程要没了），直接收工。
+                    if tx_fwd.send(e).is_err() {
+                        break;
+                    }
+                }
+            });
+    }
     // v2.23.6：装钩子之前先把"要独占的热键"推过去 ——
     // 否则开机的头几百毫秒里热键撞车还是两家一起响应。
     refresh_steal_hotkeys();
-    hook::spawn(tx);
+    hook::spawn(tx, tx_crit);
     /* v2.23.44：剪贴板历史（默认关闭，只在本机；轮询线程自己的节奏是 800ms） */
     crate::cliphist::init();
     crate::cliphist::spawn();
@@ -4045,6 +4185,10 @@ fn spawn_detector() {
             .spawn(move || {
                 let mut down: Option<(i32, i32, u32)> = None;
                 let mut dragging = false;
+                /* v3.0.5：钩子那边丢过多少条事件（channel 满）。
+                 * 只在计数变化时记一行 —— `Ev::Down` 每次点击才走一次，不是热路径；
+                 * 钩子回调里绝不能写日志（文件 I/O 会撞 300ms 超时）。 */
+                let mut last_dropped = 0u64;
                 /* 本次按下时指针是不是落在文字表面 —— 只用于"取词全失败也弹条"
                  * 的兜底。见 `Ev::Down` 和 `win::text_surface_at` 的注释。 */
                 let mut down_text_surface = false;
@@ -4062,6 +4206,16 @@ fn spawn_detector() {
                     Ev::Down(x, y, t, ctrl, text_surface) => {
                         dragging = false;
                         down_text_surface = text_surface;
+                        /* v3.0.5：钩子有没有因为 channel 满而丢过事件？
+                         * 有就记一行（只记变化，不刷屏）。丢事件意味着消费线程
+                         * 卡了很久，用户侧会表现为"划词偶尔没反应"。 */
+                        let dropped = hook::dropped_events();
+                        if dropped != last_dropped {
+                            last_dropped = dropped;
+                            win::log(&format!(
+                                "hooks: 事件 channel 满，累计丢弃 {dropped} 条（消费线程被拖住了）"
+                            ));
+                        }
                         /* 这一次"按下"时 Ctrl 是否按着 —— 触发方式选「按住 Ctrl
                          * 才弹」时的起手判据。松手时还会再取一次（见 `Ev::Up`）：
                          * 先按 Ctrl 再拖的算、拖完才松开 Ctrl 的也算，两种常见习惯
@@ -4107,17 +4261,36 @@ fn spawn_detector() {
                             }
                         }
                     }
-                    Ev::Move(x, y) => {
-                        if let Some((dx, dy, _)) = down {
-                            if (x - dx).abs() > 4 || (y - dy).abs() > 4 {
-                                dragging = true;
-                            }
-                        }
-                    }
                     Ev::Up(x, y, t, ctrl) => {
                         let d = down.take();
                         let text_surface = down_text_surface;
                         down_text_surface = false;
+                        /* v3.0.6：丢弃记账在这里也要做一遍。
+                         *
+                         * v3.0.5 只在 `Ev::Down` 里看一眼 `dropped_events()`，
+                         * 于是有一种情况**永远报不出来**：被丢掉的那条恰好就是
+                         * `Down` 自己 —— 计数确实涨了，但要等"下一次成功的 Down"
+                         * 才会被读出来。如果用户连着几次手势都因为通道满而丢了
+                         * `Down`，他看到的只有"划词完全没反应"，日志里一个字都没有。
+                         *
+                         * 放在 `Ev::Up` 里就没有这个盲区：只要有任何一条事件
+                         * 成功送达消费线程，紧跟着的那次检查就能把丢弃报出来。
+                         * `Ev::Up` 同样是每次手势才走一次，不是热路径。 */
+                        let dropped = hook::dropped_events();
+                        if dropped != last_dropped {
+                            last_dropped = dropped;
+                            win::log(&format!(
+                                "hooks: 事件 channel 满，累计丢弃 {dropped} 条（消费线程被拖住了）"
+                            ));
+                        }
+                        /* v3.0.5：`Ev::Move` 不再走 channel 了（钩子里用
+                         * `fetch_max` 记最大位移，见 `hook.rs` 文件头）。
+                         * 这里一次性取走，判据与旧代码逐字等价：
+                         * 旧 `(x-dx).abs() > 4 || (y-dy).abs() > 4` → 新 `> 4`。 */
+                        let (mdx, mdy) = hook::take_move_max();
+                        if mdx > 4 || mdy > 4 {
+                            dragging = true;
+                        }
                         /* 「按住 Ctrl 选中」的判据 = **按下时** 或 **松手时** 按着 Ctrl。
                          *
                          * 只用这两个时刻是有意的：
@@ -4639,7 +4812,6 @@ pub(crate) fn broadcast() {
      * 放在 broadcast 里是因为它是**所有**配置变化的唯一出口（设置页、恢复备份、
      * WebDAV 同步最后都会走到这儿），只在几个 set_setting 分支里各补一句迟早漏。 */
     refresh_steal_hotkeys();
-    let v = config_view();
     /* ⚠ 没有 AppHandle 就直接返回 —— 单测里会走这条路。
      * 以前是 `app()`（内部 `expect("app not ready")`），于是任何"恢复配置"
      * 的测试一调到这里就 panic，只能绕开 `restore_from_text` 去测别的，
@@ -4662,17 +4834,51 @@ pub(crate) fn broadcast() {
         "bar", "settings", "ocr", "trans", "qr", "qrgen", "iconedit", "lock", "update", "picker",
         "toast", "gridpreview",
     ];
+    /* ⚠ v3.0.5：以前这里是 `let v = config_view();` 然后 `v.clone()` 发 12 次 ——
+     * 一次广播 = 12 份 6 MB（`dirIcons` 上限）的克隆 + 12 次 6 MB 的序列化，
+     * 而且**明文**的 OCR Key / WebDAV 密码 / GitHub 令牌 / 备份密码 /
+     * 每家引擎的 key+secret 会原样进到全部 12 个窗口的 JS 上下文里。
+     *
+     * 现在：
+     *   ① 全量视图只建**一次**（`config_view_of` 要扫 icons 目录、编 data URL，
+     *      是这条路上最贵的一步）；
+     *   ② 沿着一条线削成三种形状，每种只 `to_string` **一次**：
+     *        settings —— 全量（含凭据 + 重字段）
+     *        bar      —— 凭据脱敏，保留 dirIcons / favorites
+     *        其余 10 个 —— 凭据脱敏 + 摘掉重字段
+     *      12 个窗口共享这三份字符串，`emit_json_to` 内部连 `format!` 都只做一次。
+     *
+     * ⚠ `mask_credentials` **不是幂等的**（第二次调用会把已清空的字段判成
+     * "没填"，`xxxSet` 从 true 翻成 false），所以顺序必须是
+     * "先序列化 settings → 再 mask → 序列化 bar → 再 drop_heavy → 序列化其余"，
+     * 每一步只走一遍。 */
+    let mut v = settings_view::config_view_of(&cfg_snapshot());
+    let json_settings = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+    settings_view::mask_credentials(&mut v);
+    let json_bar = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+    settings_view::drop_heavy(&mut v);
+    let json_lite = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+    let json_for = |label: &str| -> &str {
+        if settings_view::label_wants_credentials(label) {
+            &json_settings
+        } else if settings_view::label_wants_heavy(label) {
+            &json_bar
+        } else {
+            &json_lite
+        }
+    };
     for label in CFG_TARGETS {
         if a.get_webview_window(label).is_some() {
-            let _ = a.emit_to(*label, "qs://config", v.clone());
+            crate::t::emit_json_to(label, "qs://config", json_for(label));
         }
     }
     // ⚠ OCR 结果窗也得发一份。
     //   这个窗口是**复用**的（关掉再框一次还是它），而它的版式（单框 / 多框 +
     //   底部档位）完全由**参与名单**（ocrEngine + ocrMulti）决定 —— 不发给它，
     //   用户"开着结果窗去设置里勾上/取消一家、再框一次"拿到的还是旧版式。
-    //   窗口没开时 `emit_to` 是空操作（返回 Err，上面已经忽略），所以没有代价。
-    let _ = a.emit_to("ocr", "qs://config", v);
+    //   窗口没开时发过去是空操作，所以没有代价。
+    //   v3.0.5：这一份走 `json_lite`（OCR 窗不读凭据，也不读图标/收藏）。
+    crate::t::emit_json_to("ocr", "qs://config", json_for("ocr"));
 }
 
 /// **一键诊断**：把"排查问题时第一眼要看的东西"汇总成一段纯文本。
@@ -4735,8 +4941,22 @@ fn autostart_open_settings() {
 }
 
 #[crate::t::command]
-fn get_config() -> Value {
-    config_view()
+fn get_config(ctx: crate::t::Ctx) -> Value {
+    /* ⚠ v3.0.5：按**调用方**裁剪。
+     *
+     * 以前这里是裸的 `config_view()`，于是每个页面开机那句
+     * `invoke('get_config')`（bar.js / ocr.html / trans.html / region.html /
+     * lock.html / update.html / toast.html / shared.js）都会把明文 OCR Key、
+     * WebDAV 密码、GitHub 令牌、备份密码和每家引擎的 key+secret 拉进自己的
+     * JS 上下文 —— 只把 `broadcast()` 脱敏是不够的，这条路不堵等于白改。
+     *
+     * `ctx` 由 `qa-macros` 特殊注入（见 `is_ctx`），拿 `ctx.label()` 就能
+     * 知道是谁在调；`redact_view_for` 负责"settings 全量 / bar 带重字段 /
+     * 其余精简"三档。备份、导出、恢复那几条路仍然走 `config_view()` 全量，
+     * 那里必须有真凭据，否则换机器恢复不回来。 */
+    let mut v = config_view();
+    settings_view::redact_view_for(&mut v, ctx.label());
+    v
 }
 
 /// 单键写入的公共实现：**只改内存里的 cfg**，不落盘、不广播。
@@ -4751,6 +4971,17 @@ fn get_config() -> Value {
 fn set_setting(key: String, value: Value) {
     // 主题改了要额外给横条补发一次 qs://theme（见函数尾）
     let theme_key = key == "theme";
+    let autostart_key = key == "autoStart";
+    /* ⚠ v3.0.5：这两样东西必须在**锁内**算好、锁外再用 ——
+     *   · `autostart_side`：要不要走提权那条（读 `cfg.auto_elevate`）；
+     *   · `save_failed`：本次落盘成败（`save_deferred` 是异步的，
+     *     同步拿不到；见下面那段说明）。
+     * 放锁之后再去 `cfg_snapshot()` 等于把整份配置再克隆一遍。 */
+    let mut autostart_side: Option<(bool, bool)> = None;
+    /* ⚠ v3.0.5：不写初值 —— 下面那块里 `save_failed` 是**无条件**赋值的
+     * （中途 `return` 的两条路都走不到后面的读点），写个 `= false` 只会让
+     * 编译器报 "value assigned is never read"。 */
+    let save_failed;
     {
         let mut cfg = match st().cfg.lock() {
             Ok(c) => c,
@@ -4759,13 +4990,37 @@ fn set_setting(key: String, value: Value) {
         if settings_apply::apply_one_setting(&mut cfg, &key, value).is_err() {
             return; // 没生效：不落盘、不广播（与旧行为一致）
         }
-        /* v2.23.19：保存失败**不再无声无息**。
-         * `save` 现在返回成功与否；失败时 `note_save_error` 已经弹过一次托盘气泡，
-         * 这里再给设置页发一条 toast —— 用户正在这个页面里改东西，
-         * 至少当下就能看见"这次改动没存到磁盘"。 */
-        if !config::save(&cfg) {
-            toast_to_settings("设置没能保存到磁盘：这次改动重启后会回滚");
+        if autostart_key {
+            autostart_side = Some((cfg.auto_start, autostart_wants_elevate_for(&cfg)));
         }
+        /* ⚠ v3.0.5：同步 `save()` 换成 `save_deferred()`。
+         *
+         * 以前这里是"攥着全局配置锁同步写盘"：`save()` = `drain_writer()` +
+         * Argon2id 派生（30~80ms）+ AES-GCM + 原子写 + 备份轮转，全部在锁里。
+         * 设置页每敲一个字符 / 拖一下滑块就走一次，同刻的 `broadcast()`、
+         * 钩子线程的 `cfg_with` 窄读全部排队 —— 表现为"打字时界面一顿一顿"。
+         *
+         * `save_deferred` 的契约是"调用方**必须攥着 `cfg.lock()`**"（现有 52 处
+         * 都是），这里正好满足；它把快照丢进槽里，由写盘线程去抖 200ms 后写，
+         * 锁立刻就放掉了。退出路径（`shutdown_common` / `quit_with_sync` /
+         * `update_restart`）都已经 `flush_saves()`，不会丢最后一次改动
+         * （见 `shutdown_common` 的注释）。
+         *
+         * ⚠ 代价：异步写盘**当下拿不到成败**。所以这里不能再像 v2.23.19 那样
+         * 立刻给设置页发"没存到磁盘"的 toast —— 失败改由写盘线程的
+         * `note_save_error` 负责（它会弹托盘气泡 + 写日志，设置页的
+         * `lastSaveError` 也会带上原因）。这里只同步探一次"这个进程有没有
+         * 正在挂着的保存失败"，有就顺带提醒一句。 */
+        config::save_deferred(&cfg);
+        save_failed = !config::last_save_error().is_empty();
+    }
+    if save_failed {
+        toast_to_settings("设置没能保存到磁盘：这次改动重启后会回滚");
+    }
+    /* ⚠ v3.0.5：`autoStart` 的注册表 / 计划任务写入挪到锁外（见
+     * `settings_apply::apply_autostart_side_effect` 的完整说明）。 */
+    if let Some((on, wants_elevate)) = autostart_side {
+        settings_apply::apply_autostart_side_effect(on, wants_elevate);
     }
     broadcast();
     if theme_key {
@@ -4881,6 +5136,11 @@ fn set_settings(pairs: Vec<(String, Value)>) {
         return;
     }
     let mut theme_key = false;
+    /* ⚠ v3.0.5：同 `set_setting` —— 副作用参数在锁内算好、锁外再用。 */
+    let mut autostart_side: Option<(bool, bool)> = None;
+    /* ⚠ v3.0.5：同 `set_setting` —— 不写初值（无条件赋值，写 `= false` 会报
+     * "value assigned is never read"）。 */
+    let save_failed;
     {
         let mut cfg = match st().cfg.lock() {
             Ok(c) => c,
@@ -4892,15 +5152,25 @@ fn set_settings(pairs: Vec<(String, Value)>) {
             }
             if let Err(e) = settings_apply::apply_one_setting(&mut cfg, key, value.clone()) {
                 win::log(&format!("set_settings: 键 {key} 没生效（{e}），跳过"));
+                continue;
+            }
+            if key == "autoStart" {
+                /* 一批里 `autoStart` 最多出现一次；真出现多次就以最后一次为准
+                 * （和 `apply_one_setting` 逐键覆盖的语义一致）。 */
+                autostart_side = Some((cfg.auto_start, autostart_wants_elevate_for(&cfg)));
             }
         }
-        /* v2.23.19：保存失败**不再无声无息**。
-         * `save` 现在返回成功与否；失败时 `note_save_error` 已经弹过一次托盘气泡，
-         * 这里再给设置页发一条 toast —— 用户正在这个页面里改东西，
-         * 至少当下就能看见"这次改动没存到磁盘"。 */
-        if !config::save(&cfg) {
-            toast_to_settings("设置没能保存到磁盘：这次改动重启后会回滚");
-        }
+        /* ⚠ v3.0.5：同步 `save()` → `save_deferred()`，理由同 `set_setting`：
+         * 液态玻璃预设直切会一次性发六个键，同步写盘会把六个 Argon2id
+         * （30~80ms × 1 次落盘，但整个过程锁都不放）压在全局锁上。 */
+        config::save_deferred(&cfg);
+        save_failed = !config::last_save_error().is_empty();
+    }
+    if save_failed {
+        toast_to_settings("设置没能保存到磁盘：这次改动重启后会回滚");
+    }
+    if let Some((on, wants_elevate)) = autostart_side {
+        settings_apply::apply_autostart_side_effect(on, wants_elevate);
     }
     broadcast();
     if theme_key {
@@ -5276,7 +5546,18 @@ fn wd_toast(msg: impl Into<String>) {
 /// 打包当前配置。形态和「导出配置备份」完全一致 ——
 /// 自定义图标已经在 config_view() 里编成了 data URL，所以这一份就是完整配置包。
 fn backup_payload() -> Result<String, String> {
-    let plain = serde_json::to_string_pretty(&config_view()).map_err(|e| format!("打包配置失败：{e}"))?;
+    /* ⚠ v3.0.5：`to_string_pretty` → `to_string`。
+     *
+     * 这份 payload 的**唯一**去向是 `crypto::seal`（下面那句）—— 落本地备份、
+     * 上传云端、导出成 `.QuickAchieve` 全都是密文信封，没有任何人会打开看里面的
+     * 缩进。pretty 让同一份配置多约 1.72× 字节，而这份字节数会：
+     *   · 写进本地备份目录（保留最近 10 份，磁盘占用跟着乘）；
+     *   · 每次都上传到 WebDAV（流量 + 云端配额）。
+     *
+     * ⚠ 兼容性：读端一律 `serde_json::from_str::<Config>`，对空白不敏感，
+     *   云端/本地已有的 pretty 老备份照样能恢复，不需要迁移。
+     *   （真正需要 pretty 的是 `export.rs::write_plain` 的明文导出，那里没动。） */
+    let plain = serde_json::to_string(&config_view()).map_err(|e| format!("打包配置失败：{e}"))?;
     /* ⚠ 所有备份（云端 + 本机导出）都从这里出。
      *
      * v1.4.0：改成 `seal` —— 设了备份密码就用密码（可跨机恢复），
@@ -6022,6 +6303,22 @@ pub(crate) fn autostart_wants_elevate_for(cfg: &config::Config) -> bool {
 
 fn restore_local_only_settings(elevate: bool, autostart: bool) {
     let mut changed = Vec::new();
+    /* ⚠ v3.0.5：这里以前把 `config::save` 的返回值丢掉了。
+     *
+     * 丢掉的代价：云端同步跑完，界面和内存里 `autoElevate` / `autoStart` 都已经是
+     * 本机的值，但磁盘上还是云端那份 —— 用户以为"这台机器的权限/自启已经定下来了"，
+     * 重启之后又被云端那份盖回去。失败原因（磁盘满 / 目录只读 / 杀软拦写入 /
+     * 主文件锁写）只会在 `config::note_save_error` 里留一行**没有上下文的**日志，
+     * 排查时根本看不出是这条路径干的。
+     *
+     * 为什么只写日志不弹 toast：本函数跑在 WebDAV 启动同步的后台线程里，
+     * 那个时刻设置页多半还没开，`emit_to("settings", ...)` 发出去没人接；
+     * 而 `config::note_save_error` 第一次失败时已经弹过托盘气泡了，
+     * 这里补一行**带路径上下文**的日志就够了，不重复打扰用户。
+     *
+     * ⚠ `config::save` 的 `bool` 签名本次不改（改成 `Result` 是后续项，
+     * 8 个调用点要一起动，风险面比这次大得多）。 */
+    let saved_ok;
     {
         let Ok(mut c) = st().cfg.lock() else {
             return;
@@ -6038,12 +6335,21 @@ fn restore_local_only_settings(elevate: bool, autostart: bool) {
         if changed.is_empty() {
             return;
         }
-        config::save(&c);
+        // ⚠ 不写初值：下面这句是**无条件**赋值，写个 `let mut saved_ok = true;`
+        // 只会让编译器报 "value assigned is never read"。
+        saved_ok = config::save(&c);
     }
     win::log(&format!(
         "webdav: 恢复后按本机选择写回（云端那份不能决定这台机器的权限/自启）：{}",
         changed.join(" ")
     ));
+    if !saved_ok {
+        win::log(&format!(
+            "webdav: ⚠ 上面这几项没能写到磁盘（{}）—— 重启后会回滚成云端那份的值；\
+             检查磁盘空间 / 目录权限 / 杀软是否拦写入",
+            changed.join(" ")
+        ));
+    }
 }
 
 fn webdav_sync_on_start_inner() {
@@ -13007,7 +13313,12 @@ fn init_state() {
      * 可拖动、可移出。只在「识图开着 + 加到横条」时才补，详见函数注释。 */
     if config::ensure_img_bar_sentinel(&mut cfg) {
         win::log("config: 给老配置补上横条识图哨兵 @img");
-        config::save(&cfg);
+        // ⚠ v3.0.5：以前这里丢掉了返回值。启动迁移失败时内存里已经补上了、
+        // 磁盘上没补 —— 每次开机都白跑一遍迁移，日志里也看不出为什么。
+        // 只写日志不弹提示：`init_state` 跑在窗口建出来**之前**，toast 没人接。
+        if !config::save(&cfg) {
+            win::log("config: ⚠ 上面这次迁移（@img 哨兵）没能写到磁盘 —— 重启后会再跑一遍");
+        }
     }
     /* v2.23.80：老配置一次性推断「翻译是不是被用户移出过」——
      * 必须在 `ensure_trans_bar_sentinel` **之前**跑，否则后者会先把它补回去。
@@ -13015,13 +13326,19 @@ fn init_state() {
      * 全新配置本来就该带翻译按钮）。 */
     if config::infer_trans_bar_preference(&mut cfg) {
         win::log("config: 迁移 —— 记下「翻译是否被移出过」（transAddToBar）");
-        config::save(&cfg);
+        // ⚠ v3.0.5：同上，失败要留痕。签名改造（bool → Result）见后续项。
+        if !config::save(&cfg) {
+            win::log("config: ⚠ 上面这次迁移（transAddToBar）没能写到磁盘 —— 重启后会再跑一遍");
+        }
     }
     // v1.5.16：翻译按钮同样并进 bar_list（@trans 哨兵）—— 拖位置 / 换图标 /
     // 移出全靠这张表，和 @img 完全同一套机制。
     if config::ensure_trans_bar_sentinel(&mut cfg) {
         win::log("config: 给老配置补上横条翻译哨兵 @trans");
-        config::save(&cfg);
+        // ⚠ v3.0.5：同上。
+        if !config::save(&cfg) {
+            win::log("config: ⚠ 上面这次迁移（@trans 哨兵）没能写到磁盘 —— 重启后会再跑一遍");
+        }
     }
     /* v2.23.129：内置软件引擎（欧路词典）。
      *
@@ -13031,7 +13348,11 @@ fn init_state() {
      * 真点到的时候会问他要不要现在指定（见 open_app）。 */
     if config::seed_builtin_apps(&mut cfg) {
         win::log("config: 内置软件引擎首次播种完成（欧路词典；重复/同名/同 exe 的不会再写一条）");
-        config::save(&cfg);
+        // ⚠ v3.0.5：同上。这条尤其要盯 —— `apps_builtin_seeded` 是「只播一次」的
+        // 标记，内存里置位了、磁盘上没落，用户就永远看不到内置引擎那一格。
+        if !config::save(&cfg) {
+            win::log("config: ⚠ 内置软件引擎播种没能写到磁盘 —— 这次运行里能看到那一格，重启后就没了");
+        }
     }
     let _ = STATE.set(AppState {
         cfg: Mutex::new(cfg),
@@ -13053,9 +13374,17 @@ fn init_state() {
      * 必须在这里（配置刚读进 STATE 之后、任何窗口/钩子起来之前）—— 迟一步，
      * 启动瞬间的一次 Ctrl+C 就能把横条弹出来。
      *
-     * `QS_UNLOCK=1` 是**仅调试/自动化用**的逃生口：探针在设了密码的机器上跑
-     * 全套测试时不必每次都输密码（和 QS_NO_ELEVATE 那类开关一个性质）。 */
-    let skipper = std::env::var("QS_UNLOCK").map(|v| v == "1").unwrap_or(false);
+     * ⚠ v3.0.6（M1）：`QS_UNLOCK=1` 收进 `win::test_escape_flag` 的门 ——
+     * **release 构建下恒为 false**。
+     *
+     * 以前它是裸 `env::var`，于是**任何能写本进程环境变量的人都能跳过启动密码**
+     * （同用户的低完整性进程即可）。主理人裁定门控：它和被门控那批
+     * （`QS_UPDATE_API` 等）是同一个威胁模型 ——「同用户进程只要能设环境变量
+     * 就能用它」。
+     *
+     * 对测试**零成本**：探针在设了密码的机器上跑全套测试时不必每次输密码，
+     * 而 `test_escape_flag` 正是为这个场景设计的 —— debug / test 构建下照旧生效。 */
+    let skipper = win::test_escape_flag("QS_UNLOCK");
     let has_pwd = cfg_with(|c| !c.startup_password_hash.is_empty());
     LOCKED.store(has_pwd && !skipper, Ordering::SeqCst);
     if has_pwd && !skipper {
@@ -13079,18 +13408,36 @@ const DEFAULT_WV_ARGS: &str =
 /// 后建的那个会直接失败 —— 报 HRESULT 0x8007139F
 /// 「组或资源的状态不是执行请求操作的正确状态」。
 /// 之前横条带了 --disable-gpu-sandbox、设置窗口没带，于是设置窗口**永远打不开**。
+///
+/// ⚠⚠ v3.0.6（M1）：`QS_T_WV_ARGS` 收进 `win::test_escape_hatch` 的门 ——
+/// **release 下恒为 `None`，永远用 `DEFAULT_WV_ARGS`**。
+///
+/// # 这是本轮最危险的一个未门控逃生口
+///
+/// 它喂给**全部 11 个窗口**的 `additional_browser_args`（icon_cmds / img_tools /
+/// main 多处 / settings_misc / toast / update_cmds）。注入
+/// `--remote-debugging-port=9222` 之后：攻击者用 CDP 连上 → 在 settings 窗口里
+/// 跑任意 JS → `invoke('get_config')` 拿**明文凭据** + 任意命令执行。
+///
+/// **比特意门控的 `QS_UPDATE_API` 更直接** —— 后者只是改更新源，前者是直接
+/// 拿到浏览器调试端口。
 fn wv_args() -> String {
-    std::env::var("QS_T_WV_ARGS").unwrap_or_else(|_| DEFAULT_WV_ARGS.to_string())
+    win::test_escape_hatch("QS_T_WV_ARGS").unwrap_or_else(|| DEFAULT_WV_ARGS.to_string())
 }
 
 /// 组装横条窗口。默认就是正式配置；排查时可以用 QS_T_* 环境变量逐项改，
 /// 免得每换一个组合就要重新编译一次。
 fn build_bar_window(app: &crate::t::App) -> crate::t::Result<()> {
-    let env_on = |k: &str| std::env::var(k).map(|v| v == "1").unwrap_or(false);
-    let env_off = |k: &str| std::env::var(k).map(|v| v == "0").unwrap_or(false);
+    /* ⚠ v3.0.6（M1）：同上，走逃生口门。 */
+    let env_on = |k: &str| win::test_escape_flag(k);
+    /* ⚠ v3.0.6（M1）：`env_on` / `env_off` 是**间接**的环境变量读取口 —— 之前
+     * 它们裸读 `env::var`，于是 `QS_T_DECOR` / `QS_T_TRANSPARENT` / `QS_T_SHADOW` /
+     * `QS_T_FOCUS` / `QS_T_TOPMOST` / `QS_T_SKIP` 这六个窗口外观开关全都绕过了
+     * 逃生口门（release 下依然可被同用户进程设置）。现在统一走 `test_escape_*`，
+     * release 下 `env_on` 恒为 false、`env_off` 恒为 false —— 即全部走默认值。 */
+    let env_off = |k: &str| win::test_escape_hatch(k).as_deref() == Some("0");
 
-    let (px, py) = std::env::var("QS_T_POS")
-        .ok()
+    let (px, py) = win::test_escape_hatch("QS_T_POS")
         .and_then(|s| {
             let mut it = s.split(',');
             let a: i32 = it.next()?.trim().parse().ok()?;
@@ -13243,7 +13590,17 @@ fn main() {
         return;
     }
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let env_on = |k: &str| std::env::var(k).map(|v| v == "1").unwrap_or(false);
+    /* ⚠ v3.0.6（M1）：走逃生口门。
+     *
+     * ⚠⚠ 但 `QS_BOOT` 是**生产机制**（跨进程传"这次是开机自启拉起来的"这个
+     * 事实，见下面 `boot_start` 那段注释），它有生产读端也有生产写端
+     * （`win.rs::relaunch_as_admin` 读它来决定给不给 `--autostart`）。
+     * 门控掉它 = 提权重启后丢掉"我是开机启动的"这个事实（托盘图标挂不上）。
+     * 所以这个闭包**只对测试钩子生效**，`QS_BOOT` 单独裸读。 */
+    let env_on = |k: &str| win::test_escape_flag(k);
+    /* 生产机制：开机自启标记。`ShellExecuteW` 传不了环境变量，所以提权重启
+     * 那一跳靠它把"我是开机启动的"这个事实带过去。 */
+    let boot_env = std::env::var("QS_BOOT").map(|v| v == "1").unwrap_or(false);
 
     // 「取当前应用」要用：采"最近一个外部前台窗口"（见 start_foreground_sampler）
     start_foreground_sampler();
@@ -13258,7 +13615,7 @@ fn main() {
      *      `relaunch_as_admin` 把这个参数原样带过去；
      *   ③ 开机那一刻 shell 往往还没就绪，托盘图标会挂到不存在的通知区 ——
      *      认出来就先等一会儿（见单实例检查之后那段）。 */
-    let boot_start = flag(crate::autostart::BOOT_ARG) || env_on("QS_BOOT");
+    let boot_start = flag(crate::autostart::BOOT_ARG) || boot_env;
     if boot_start {
         /* 用原子量而不是 `set_var`：这个点之前已经起过前台采样线程了，
          * 改环境块与别的线程读环境是一对真实的数据竞争（见 win::BOOT_START）。 */
@@ -13347,7 +13704,27 @@ fn main() {
     // 那会把「点得准不准」和「存档机制对不对」两件事搅在一起，出错时说不清。
     if flag("--touch-config") {
         let cfg = config::load();
-        config::save(&cfg);
+        /* ⚠ v3.0.5：以前这里把返回值丢掉了，**失败也 exit(0)**。
+         *
+         * 这条探针的**全部意义**就是"确认程序自己存过一次"，用它来验 `.bak`
+         * 能不能救回配置。保存失败却报成功，等于让"存档机制对不对"这类测试
+         * 拿到一个假绿灯 —— 脚本看到 exit 0 就往下走，最后把"没落盘"误判成
+         * "`.bak` 救不回来"。
+         *
+         * 所以这里必须说人话 + 给非零退出码。注意这条路径**不进界面**，
+         * 没有窗口可弹 toast，只能走 stderr。
+         * （`tools/archive/run-config-persist-verify.py` 目前不检查 returncode，
+         * 改成 1 不会破坏它；真要用它把关的话现在才真正把得住。）
+         *
+         * ⚠ `config::save` 的 `bool` 签名本次不改（改 `Result` 是后续项）。 */
+        if !config::save(&cfg) {
+            eprintln!(
+                "--touch-config: ⚠ 配置没能写到磁盘（{}）—— .bak 也不会产生，\
+                 这次探针不能算通过",
+                config::config_path().display()
+            );
+            std::process::exit(1);
+        }
         std::process::exit(0);
     }
     // --restore-probe <备份文件名>：走设置页「点一行恢复」那条**完全相同**的路，
@@ -13527,7 +13904,7 @@ fn main() {
     //   QuickAchieve.exe --uia-probe
     // 可选 QS_UIA_PROBE_PT=x,y 指定要探的点（默认只探前台窗口）。
     if flag("--uia-probe") {
-        let pt = std::env::var("QS_UIA_PROBE_PT").ok().and_then(|s| {
+        let pt = win::test_escape_hatch("QS_UIA_PROBE_PT").and_then(|s| {
             let mut it = s.split(',');
             let x = it.next()?.trim().parse::<i32>().ok()?;
             let y = it.next()?.trim().parse::<i32>().ok()?;
@@ -13685,6 +14062,21 @@ fn main() {
         // 同时打到 stderr（调试构建带控制台时能直接看见；正式构建没有控制台也无害）
         eprintln!("PANIC {loc} {msg}");
         win::log_sync(&format!("PANIC {loc} {msg}"));
+        /* v3.0.6：panic 现场补一次 flush（v3.0.5 之前这里只写日志）。
+         *
+         * 为什么需要：本轮把热路径改成了 `save_deferred()`（200ms 去抖），
+         * 于是"最后一次改动"存在一个 200ms 的窗口里 —— 用户刚点完设置就
+         * 触发 panic 的话，那份改动**永远写不下去**（进程马上就没了）。
+         * 这不是本轮引入的缺陷（v3.0.5 就有），但本轮把敞口放大了。
+         *
+         * 为什么用 `flush_saves_for_panic()` 而不是 `flush_saves()`：后者会
+         * `lock()` 阻塞锁 + 无限等写盘线程，而 panic 可能就发生在正攥着
+         * `SLOT` 的帧里 —— 那会**永久死锁**，比丢 200ms 配置严重得多。
+         * 详见 `config.rs::flush_saves_for_panic` 的注释。
+         *
+         * 放在 `log_sync` **之后**：日志先落盘（那是排查 panic 唯一的线索），
+         * 再花最多 300ms 抢救配置。 */
+        crate::config::flush_saves_for_panic();
         /* 建 WebView2 失败是唯一一种"必须告诉用户"的 panic。
          *
          * 实测成因很具体：上一个实例被强杀（或任务管理器结束进程）之后，它的
@@ -13916,6 +14308,11 @@ fn main() {
             // v2.23.36：一键诊断（设置页「关于」里的「复制诊断信息」）
             diagnostics_text,
             copy_diagnostics,
+            /* ⚠ v3.0.5：`bridge.js::winProxy()` 从第一天起就转发到这条命令，
+             * 而 Rust 侧一直零实现 —— 锁屏窗 / 更新窗因此拖不动（两处的
+             * `try { startDragging() } catch (_) {}` 把"未知命令"吞掉了）。
+             * 见 `__qs_window_op` 的完整说明。 */
+            __qs_window_op,
             // v2.23.117：开机自启 —— 现查状态 / 立即修复 / 打开系统启动项页
             autostart_state,
             autostart_repair,
@@ -14188,10 +14585,10 @@ fn main() {
                     let addr = h.0 as isize;
                     BAR_HWND.store(addr, Ordering::Relaxed);
                     let hwnd = HWND(addr as *mut c_void);
-                    if !std::env::var("QS_NO_OVERLAY").map(|v| v == "1").unwrap_or(false) {
+                    if !win::test_escape_flag("QS_NO_OVERLAY") {
                         win::make_overlay(hwnd);
                     }
-                    if !std::env::var("QS_STATIC_POS").map(|v| v == "1").unwrap_or(false) {
+                    if !win::test_escape_flag("QS_STATIC_POS") {
                         let _ = w.set_position(crate::t::PhysicalPosition::new(OFFSCREEN, OFFSCREEN));
                     }
                     win::log(&format!("bar hwnd = {:#x}, admin = {}", addr, win::is_admin()));
@@ -14201,7 +14598,7 @@ fn main() {
             }
 
             // 对照实验：一个最普通的窗口，用来判断「WebView2 到底会不会画」
-            if std::env::var("QS_PROBE_WINDOW").map(|v| v == "1").unwrap_or(false) {
+            if win::test_escape_flag("QS_PROBE_WINDOW") {
                 match WebviewWindowBuilder::new(
                     app,
                     "probe",
@@ -14368,7 +14765,7 @@ fn main() {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_millis(1500));
                     // 默认带链接，好让自检能验证「有链接时按钮出现」这条路径
-                    let text = std::env::var("QS_T_OCR_TEXT").unwrap_or_else(|_| {
+                    let text = win::test_escape_hatch("QS_T_OCR_TEXT").unwrap_or_else(|| {
                         "示例识别结果 QuickAchieve 12345\n\
                          官网 https://example.com/docs 和 www.test.org/b 都可打开"
                             .to_string()
@@ -14383,8 +14780,8 @@ fn main() {
             if trans_demo {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_millis(1500));
-                    let text = std::env::var("QS_T_TRANS_TEXT")
-                        .unwrap_or_else(|_| "Hello, world! 这是翻译功能的联调文字。".to_string());
+                    let text = win::test_escape_hatch("QS_T_TRANS_TEXT")
+                        .unwrap_or_else(|| "Hello, world! 这是翻译功能的联调文字。".to_string());
                     let cfg = cfg_snapshot();
                     open_trans_window(text, cfg.trans_target);
                 });
@@ -14652,6 +15049,487 @@ mod hook_clipboard_guard {
                 "hook.rs 里出现了 `{bad}` —— 低级钩子回调绝不能碰剪贴板，会卡住用户的复制"
             );
         }
+    }
+}
+
+/// v3.0.5 三条"改错了不会有人发现"的回归护栏（第 1 / 2 / 5 项）。
+///
+/// 这三条的共同点是**症状不在编译期、也不在用户能看见的地方**：
+///   · 第 1 项：命令没注册 → 前端 `catch (_) {}` 吞掉 → 窗口拖不动但零报错；
+///   · 第 2 项：逃生口没门控 → release 构建照样读 → 劫持更新源，无任何可见症状；
+///   · 第 5 项：退出路径漏 `flush_saves` → 最后一次改动丢失，同样零报错。
+///
+/// 所以用和 `hook_clipboard_guard` 同一套手法：读源码 + 断言结构，
+/// 以后谁改回去，测试当场红。
+#[cfg(test)]
+mod v305_guards {
+    /// 去掉整行注释后的源码（`//`、`/*`、`*` 开头的行）。
+    ///
+    /// ⚠ 为什么要先去注释：本仓库的注释里大量引用被禁的写法本身
+    /// （比如"以前这里是 `std::env::var(\"QS_UPDATE_API\")`"），
+    /// 不去注释的话护栏会被自己的说明文字误伤。
+    fn code_of(src: &str) -> String {
+        src.lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("//") || t.starts_with("/*") || t.starts_with('*'))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /* ── 第 1 项：`__qs_window_op` 必须在命令表里 ─────────────────────── */
+
+    /// 命令表就是 `generate_handler!` 里那一串 `__qs_reg_*()` 的返回值，
+    /// 所以"命令在不在表里"等价于"这个注册函数在不在、名字对不对"。
+    ///
+    /// 直接调注册函数而不是去解析 `Builder`（命令表在 `Builder::run` 里才装进
+    /// `OnceLock`，测试环境起不了事件循环）。这条能抓住两种回退：
+    ///   · 有人把 `__qs_window_op` 从 `generate_handler!` 列表里删掉（注册函数还在，
+    ///     但命令表里没有）→ 由下面那条源码断言负责；
+    ///   · 有人把函数改名 / 改成 async（注册函数不存在或语义变了）→ 这条负责。
+    #[test]
+    fn 窗口操作命令必须在命令表里() {
+        let (name, _inv, is_async) = super::__qs_reg___qs_window_op();
+        assert_eq!(
+            name, "__qs_window_op",
+            "注册名必须与前端 `invoke('__qs_window_op', …)` 完全一致，\
+             差一个字就是「未知命令」—— 而前端的 catch 会把它吞掉，窗口拖不动且零报错"
+        );
+        assert!(
+            !is_async,
+            "窗口操作必须留在主线程（sync）：startDragging 要在主线程上发 \
+             WM_NCLBUTTONDOWN，丢到工作线程会操作到别的线程的窗口"
+        );
+    }
+
+    /// `generate_handler!` 列表里必须真的写着这条命令。
+    ///
+    /// 注册函数存在 ≠ 命令表里有它 —— 忘了往 `generate_handler!` 里加的话，
+    /// 前端照样拿到「未知命令」。这条是上一条的另一半。
+    #[test]
+    fn 窗口操作命令必须写进generate_handler列表() {
+        let src = code_of(include_str!("main.rs"));
+        // 列表项是 `            __qs_window_op,` 这种形态（宏按整条路径取最后一段）。
+        assert!(
+            src.contains("__qs_window_op,"),
+            "generate_handler! 列表里必须留着 `__qs_window_op` —— \
+             删掉它，锁屏窗（ui/lock.html）和更新窗（ui/update.html）就再也拖不动了"
+        );
+    }
+
+    /* ── 第 2 / M1 项：全仓 `QS_*` 逃生口必须过门（白名单制） ──────────── */
+
+    /// **全仓 `QS_*` 环境变量读取点必须走 `test_escape_*` 的门**，只有下面
+    /// 白名单 / test-only 豁免表里的例外。
+    ///
+    /// # 为什么从"正向断言 5 个 update 变量"改成全仓白名单扫描
+    ///
+    /// v3.0.5 那版只断言 `update.rs` 里那 5 个变量，于是**漏了一整批**：
+    ///   · `QS_T_WV_ARGS`（喂给**全部 11 个窗口**的 `additional_browser_args`）
+    ///     —— 注入 `--remote-debugging-port=9222` → CDP → 在 settings 窗口跑
+    ///     任意 JS → `invoke('get_config')` 拿**明文凭据** + 任意命令执行。
+    ///     **比特意门控的 `QS_UPDATE_API` 更直接。**
+    ///   · `QS_UNLOCK` —— 跳过启动密码。
+    ///   · 以及 `QS_T_*` / `QS_UIA_PROBE_*` / `QS_STATIC_POS` / `QS_NO_OVERLAY` /
+    ///     `QS_SELFTEST` / `QS_DEBUG` / `QS_TRACE` 等一批低危测试钩子。
+    ///
+    /// **白名单制是唯一能防"下次再漏"的做法**：新增一个 `QS_*` 时，如果既不在
+    /// 白名单里、又没走 `test_escape_*`，这条测试当场红。
+    ///
+    /// # 白名单里那几个为什么不该门控
+    ///
+    ///   · `QS_DATA_DIR` —— **便携版的用户功能**，不是测试钩子。便携版用户靠
+    ///     它把配置目录指到 exe 旁边（`config.rs` 注释里写明是用户功能）。
+    ///     门掉它等于把便携版这个产品形态废掉。
+    ///   · `QS_INSTANCE_TAG` —— **多实例隔离**用的用户功能（同时开正式版和
+    ///     便携版时靠它区分互斥体）。同样不是测试钩子。
+    ///
+    ///   · `QS_NO_CLOUD` —— **限制性（deny）开关，方向和逃生口相反**：置 1 只会
+    ///     让 `is_isolated_instance()` 返回 `true`，从而**跳过** WebDAV 上传 / 下载，
+    ///     拿不到任何新能力（既不能改更新源、也不能跳过密码、也读不到凭据）。
+    ///     门掉它不但没收益，还会**重演注释里那场血泪教训**：
+    ///     `is_isolated_instance` 存在的唯一目的就是"测试实例别把测试配置传到
+    ///     用户的坚果云上"—— 而自动化验证很可能跑在 release 构建上，一旦这个开关
+    ///     在 release 失效，测试实例退出会把测试数据覆盖到用户云端、用户下次启动
+    ///     再被那份"较新"的云端配置覆盖回去（用户横条上的引擎、快捷键全丢）。
+    ///     **把一道"只减能力"的保险门控掉，是净负收益。**
+    ///
+    ///   · `QS_TAKEOVER` —— **生产机制，不是测试钩子**。`update_cmds.rs:490` 的
+    ///     `cmd.env("QS_TAKEOVER", "1")`（"更新并重启"拉起新进程时带的）和
+    ///     `main.rs` 里 `--takeover` 参数翻译成的 `set_var` 都是**生产写端**。
+    ///     它是 v1.3.0 修的那个真 bug 的修法本身：门控掉读端 → 新进程判"已有一个
+    ///     在跑"立刻自杀、老进程也退了 → **用户点了「更新并重启」两个进程都没了**。
+    ///     （M1 一度把它门控了，是功能回归，本轮已改回裸读。）
+    ///     安全面：它只能让本进程"多等一会儿再启动"，拿不到任何新能力。
+    ///     release 产物里这个字符串**本来就该在**（写端要它），不属于取证归零那一类。
+    ///
+    ///   · `QS_BOOT` —— 同上，**生产机制**。`main.rs` 的 `boot_start` 和
+    ///     `win.rs::relaunch_as_admin` 都读它：提权重启那一跳 `ShellExecuteW`
+    ///     传不了环境变量，靠它把"这次是开机自启拉起来的"这个事实带过去。
+    ///     门控掉 = 提权后的实例丢掉这个事实（shell 就绪等待被跳过 → 托盘图标挂不上）。
+    ///
+    /// `QS_DATA_DIR` / `QS_INSTANCE_TAG` 的共同点：它们**不改变安全边界**
+    /// （只能指到"另一个数据目录" / "另一个实例名"），而逃生口那批能改更新源、
+    /// 跳过密码、开调试端口。`QS_TAKEOVER` / `QS_BOOT` / `QS_NO_CLOUD` 则连
+    /// "改变行为方向"都做不到 —— 前两个只是跨进程传一个已定的启动事实，
+    /// 后一个只减能力。
+    ///
+    /// # `TEST_ONLY_EXEMPT` 为什么用"位置"而不是"名字"判豁免
+    ///
+    /// `update.rs` 的 `#[cfg(test)] mod tests` 里还有两条
+    /// `std::env::var("QS_UPDATE_API").is_err()` 探测语句（判断"逃生口有没有被设"，
+    /// 好决定要不要断言默认地址）。它们**不会进 release 二进制**，所以不是提权面，
+    /// 但字面上就是裸读。
+    ///
+    /// 豁免条件写成 `命中点偏移 > 该文件第一个 #[cfg(test)] 的偏移`：这样将来
+    /// 有人在**生产代码**里写 `env::var("QS_UPDATE_API")` 照样红 —— 只有真在
+    /// test 模块里的那份能过。同时再断言"豁免表里每一项都真的命中了"，防止
+    /// 豁免表过期后变成一扇永远敞开的门。
+    #[test]
+    fn 全仓QS环境变量必须走逃生口门或白名单() {
+        /* ① 显式白名单：非测试语义、且不改变安全边界的用户功能 / 生产机制，**不门控**。 */
+        const WHITELIST: &[&str] = &[
+            "QS_DATA_DIR",     // 便携版：用户把配置目录指到 exe 旁边
+            "QS_INSTANCE_TAG", // 多实例隔离：区分正式版 / 便携版的互斥体
+            "QS_NO_CLOUD",     // 限制性开关：置 1 只让云端更安全（理由见 doc）
+            "QS_TAKEOVER",     // 生产机制：更新并重启的"交班"（门控=功能回归）
+            "QS_BOOT",         // 生产机制：提权重启那一跳传"开机自启"事实
+        ];
+
+        /* ② test-only 豁免：**只**认"命中点在 `#[cfg(test)]` 之后"这个位置判据。 */
+        const TEST_ONLY_EXEMPT: &[(&str, &str)] = &[
+            ("update.rs", "QS_UPDATE_API"),
+            ("update.rs", "QS_UPDATE_WEB"),
+        ];
+
+        /* 扫全仓 src 下的 .rs（不只 update.rs）。 */
+        let files: &[(&str, &str)] = &[
+            ("main.rs", include_str!("main.rs")),
+            ("win.rs", include_str!("win.rs")),
+            ("t.rs", include_str!("t.rs")),
+            ("update.rs", include_str!("update.rs")),
+            /* v3.0.6（M1）补进扫描范围：它是 `QS_TAKEOVER` 的**生产写端**所在
+             * 文件（`cmd.env("QS_TAKEOVER", "1")`），以前不在清单里，等于这条
+             * 扫描对它完全无覆盖。补进来之后将来有人在这儿加裸读也会被抓住。 */
+            ("update_cmds.rs", include_str!("update_cmds.rs")),
+            ("config.rs", include_str!("config.rs")),
+            ("hook.rs", include_str!("hook.rs")),
+            ("clip.rs", include_str!("clip.rs")),
+            ("capture_flow.rs", include_str!("capture_flow.rs")),
+            ("selection.rs", include_str!("selection.rs")),
+            ("iconedit.rs", include_str!("iconedit.rs")),
+            ("settings_view.rs", include_str!("settings_view.rs")),
+            ("wechat_ocr.rs", include_str!("wechat_ocr.rs")),
+            ("autostart.rs", include_str!("autostart.rs")),
+            ("settings_misc.rs", include_str!("settings_misc.rs")),
+        ];
+
+        /* 裸读环境变量的两种形态：`env::var("QS_X")` / `env::var_os("QS_X")`。
+         *
+         * ⚠ 不用 `regex`（本仓库没有这个依赖，加一个只为一条测试太重）——
+         * 这里手写扫描：找 `env::var(` / `env::var_os(`，再取紧随其后的
+         * 第一个双引号串。够用且零依赖。 */
+        let mut 未过门: Vec<String> = Vec::new();
+        /* 存成 owned 的 `String`：`name` 是从本轮的 `src` 借出来的，
+         * 而 `src` 每轮循环结束就析构了，借用不能活过循环。 */
+        let mut 已豁免: Vec<(String, String)> = Vec::new();
+        let mut 计数 = 0usize;
+        for (fname, raw) in files {
+            let src = code_of(raw);
+            /* 该文件里第一个 `#[cfg(test)]` 的偏移；没有就是 `usize::MAX`，
+             * 于是"命中点在其之后"永远为假 —— 一个 test-only 豁免都不可能生效。 */
+            let cfg_test_at = src.find("#[cfg(test)]").unwrap_or(usize::MAX);
+            for needle in ["env::var(\"", "env::var_os(\""] {
+                let mut from = 0usize;
+                while let Some(off) = src[from..].find(needle) {
+                    let hit = from + off;
+                    let start = hit + needle.len();
+                    let Some(end) = src[start..].find('"') else { break };
+                    let name = &src[start..start + end];
+                    from = start + end;
+                    if !name.starts_with("QS_") {
+                        continue;
+                    }
+                    计数 += 1;
+                    if WHITELIST.contains(&name) {
+                        continue;
+                    }
+                    /* test-only 豁免：名字在表里 **且** 命中点真在该文件的
+                     * `#[cfg(test)]` 之后。缺任何一条都按裸读处理。 */
+                    if TEST_ONLY_EXEMPT.iter().any(|(f, n)| f == fname && *n == name)
+                        && hit > cfg_test_at
+                    {
+                        已豁免.push((fname.to_string(), name.to_string()));
+                        continue;
+                    }
+                    未过门.push(format!("{fname}: {name}"));
+                }
+            }
+        }
+        assert!(
+            计数 > 0,
+            "一条裸读都没扫到 —— 说明正则或文件清单失效了，这条测试已经形同虚设"
+        );
+        assert!(
+            未过门.is_empty(),
+            "下列 `QS_*` 还在裸读环境变量（既不在白名单里、也没走 `test_escape_*`）:\n  {}\n\
+             修法：改成 `win::test_escape_flag(\"X\")` / `win::test_escape_hatch(\"X\")`；\n\
+             若它确实是用户功能（不是测试钩子），把它加进这条测试的 WHITELIST 并写清理由；\n\
+             若它在 `#[cfg(test)]` 模块里（不进 release 二进制），加进 TEST_ONLY_EXEMPT。",
+            未过门.join("\n  ")
+        );
+        /* 反向断言：豁免表里每一项都必须真的命中过。
+         * 否则豁免表会随着代码演化慢慢变成一扇"谁都能过"的门（写了但已不存在
+         * 的条目无人清理，一旦有人挪了位置就白捡一条豁免）。 */
+        for (f, n) in TEST_ONLY_EXEMPT {
+            assert!(
+                已豁免.iter().any(|(hf, hn)| hf == f && hn == n),
+                "TEST_ONLY_EXEMPT 里的 `{f}: {n}` 一次都没命中 —— \
+                 说明它要么已经不在 `#[cfg(test)]` 之后了（豁免失效，是真漏网，\
+                 应该走 `test_escape_*`），要么代码已变（把这条豁免删掉）"
+            );
+        }
+        /* 生产路径必须真的过门：豁免只覆盖 test 模块里那两条探测语句，
+         * `latest_api()` / `latest_web()` 本身还得走 `escape_hatch`。 */
+        let upd_src = code_of(include_str!("update.rs"));
+        for (fn_name, var) in [("fn latest_api()", "QS_UPDATE_API"), ("fn latest_web()", "QS_UPDATE_WEB")] {
+            let at = upd_src
+                .find(fn_name)
+                .unwrap_or_else(|| panic!("找不到 `{fn_name}` —— 签名变了的话这条断言要跟着改"));
+            let body = &upd_src[at..at + 400];
+            assert!(
+                body.contains(&format!("escape_hatch(\"{var}\")")),
+                "`{fn_name}` 必须通过 `escape_hatch(\"{var}\")` 读地址 —— \
+                 直接裸读环境变量的话，release 构建照样能被改更新源，\
+                 而这条链的终点是「替换掉用户机器上的 exe」"
+            );
+        }
+
+        /* ④ 防回归：白名单里那两个**生产机制**必须真的还是生产机制。
+         *
+         * M1 里我一度把 `QS_TAKEOVER` / `QS_BOOT` 当成测试钩子门控了 ——
+         * 结果 release 下「更新并重启」会让**两个进程都没了**（新进程判
+         * "已有一个在跑"立刻自杀，老进程那边也退了），而当时这条测试是**绿的**。
+         *
+         * 教训：光靠上面那条"每个 `QS_*` 都过门或进白名单"的正向断言**拦不住**
+         * 把生产机制误门控 —— 门控后的代码在 release 下不报错、不 panic，
+         * 只是行为变了。所以这里反向钉三条：
+         *   · 读端**不许**出现 `test_escape_flag/hatch("QS_TAKEOVER"|"QS_BOOT")`；
+         *   · 读端**必须**是裸 `std::env::var(...)`（防止"顺手删掉读端"这种更隐蔽的回归）；
+         *   · 写端必须在**生产代码**里真的存在（`set_var` / `cmd.env`）。
+         * 一旦有人把它们改回 `test_escape_*`，写端和读端就对不上，这条立刻红。 */
+        let win_src = code_of(include_str!("win.rs"));
+        let main_src = code_of(include_str!("main.rs"));
+        let updcmds_src = code_of(include_str!("update_cmds.rs"));
+        for var in ["QS_TAKEOVER", "QS_BOOT"] {
+            for (fname, src) in [("win.rs", win_src.as_str()), ("main.rs", main_src.as_str())] {
+                for gated in [
+                    format!("test_escape_flag(\"{var}\")"),
+                    format!("test_escape_hatch(\"{var}\")"),
+                ] {
+                    assert!(
+                        !src.contains(&gated),
+                        "`{fname}` 里出现了 `{gated}` —— `{var}` 是**生产机制**，\
+                         绝不能走逃生口门。门控掉之后 release 下读端恒为 false，\
+                         「更新并重启」/「提权重启」会当场失效（这正是 v1.3.0 修过的那个真 bug）。\
+                         请改回裸读 `std::env::var(\"{var}\")`。"
+                    );
+                }
+            }
+        }
+        /* 读端必须真的在（裸读）。 */
+        assert!(
+            win_src.contains("std::env::var(\"QS_TAKEOVER\")"),
+            "`win.rs::already_running` 必须裸读 `QS_TAKEOVER` —— 它是「更新并重启」\
+             时新进程等老进程让出单实例互斥体的唯一依据，删掉/门控 = 两个进程都没了"
+        );
+        assert!(
+            win_src.contains("std::env::var(\"QS_BOOT\")"),
+            "`win.rs::relaunch_as_admin` 必须裸读 `QS_BOOT` —— 它决定提权重启那一跳\
+             给不给 `--autostart`；门控 = 提权后的实例丢掉\"我是开机启动的\"这个事实\
+             （shell 就绪等待被跳过 → 托盘图标挂不上）"
+        );
+        assert!(
+            main_src.contains("std::env::var(\"QS_BOOT\")"),
+            "`main.rs` 的 `boot_env` 必须裸读 `QS_BOOT` —— 同上（`boot_start` 靠它）"
+        );
+        /* 写端必须在**生产代码**里真的存在。
+         *
+         * ⚠ 这里不能用"第一个 `#[cfg(test)]`"当测试代码起点：main.rs 里第 5649 字节
+         * 有一条 `#[cfg(test)] use settings_apply::apply_one_setting;` —— 门控的是
+         * 一条 `use`，不是测试模块，拿它当起点会把后面全部生产代码判成测试代码。
+         * 所以只认"`#[cfg(test)]` 后面紧跟 `mod `"的那一处。 */
+        let 首个测试模块 = |src: &str| -> usize {
+            let mut from = 0usize;
+            while let Some(off) = src[from..].find("#[cfg(test)]") {
+                let hit = from + off;
+                let after = hit + "#[cfg(test)]".len();
+                if src[after..].trim_start().starts_with("mod ") {
+                    return hit;
+                }
+                from = after;
+            }
+            usize::MAX
+        };
+        let 生产写端 = |src: &str, var: &str| -> bool {
+            let 测试起点 = 首个测试模块(src);
+            for needle in [format!("set_var(\"{var}\""), format!("env(\"{var}\"")] {
+                let mut from = 0usize;
+                while let Some(off) = src[from..].find(&needle) {
+                    if from + off < 测试起点 {
+                        return true;
+                    }
+                    from += off + needle.len();
+                }
+            }
+            false
+        };
+        assert!(
+            生产写端(&updcmds_src, "QS_TAKEOVER"),
+            "`update_cmds.rs` 里必须有 `cmd.env(\"QS_TAKEOVER\", \"1\")`（生产写端）—— \
+             它是 v1.3.0 那个真 bug 的修法本身。读端在 `win.rs`、写端在这里，\
+             少任何一端「更新并重启」都起不来"
+        );
+        assert!(
+            生产写端(&main_src, "QS_TAKEOVER"),
+            "`main.rs` 里必须有 `std::env::set_var(\"QS_TAKEOVER\", \"1\")`（把 `--takeover` \
+             命令行参数翻译成环境变量，`ShellExecuteW` 传不了环境变量只能传参数）—— 同上"
+        );
+    }
+
+    /// 门本身必须是**编译期**的（`cfg!`），不能是运行期判断。
+    ///
+    /// 写成运行期（比如读一个"是否 release"的全局标志）的话，只要有人加了
+    /// 一条早启动的初始化把它置错，整道门就形同虚设；而 `cfg!` 由编译器
+    /// 按 profile 决定，没有被运行期状态污染的余地。
+    #[test]
+    fn 逃生口门必须是编译期的() {
+        let src = code_of(include_str!("win.rs"));
+        assert!(
+            src.contains("cfg!(any(debug_assertions, test))"),
+            "win.rs 里必须留着 `cfg!(any(debug_assertions, test))` 这道编译期闸门 —— \
+             它是全部测试逃生口在 release 下失效的唯一依据"
+        );
+        // `test_escape_hatch` / `test_escape_flag` 两个函数体里都得有。
+        assert!(
+            src.matches("cfg!(any(debug_assertions, test))").count() >= 2,
+            "`test_escape_hatch` 和 `test_escape_flag` 是两个函数，\
+             少门控其中一个就等于给 release 留了半个口子"
+        );
+    }
+
+    /* ── 第 5 项：退出路径必须 flush ─────────────────────────────────── */
+
+    /// `set_setting` / `set_settings` 改成 `save_deferred` 之后，"最后一次改动
+    /// 会不会丢"完全取决于**每条退出路径都 flush**。这条把三条退出路径钉住：
+    ///   · `shutdown_common`（所有正常退出入口共用）；
+    ///   · `update_cmds.rs` 里"更新并重启"那条 —— 它**不走** `shutdown_common`，
+    ///     必须自己 flush，而且要在 spawn 新进程**之前**；
+    ///   · **panic hook**（`main.rs` 与 `t.rs` 各一个）—— v3.0.6 补的。
+    ///
+    /// # 为什么 v3.0.6 要把 panic hook 加进来
+    ///
+    /// v3.0.5 那版这条测试的名字叫「退出路径必须flush待写配置」，但只断言了
+    /// 上面两条**正常退出**路径，panic 现场一条都没测 —— **名不副实**：
+    /// 名字承诺"每条退出路径"，实际只覆盖了两条。QA 指出后本轮补上断言，
+    /// 而不是把名字改窄（因为 panic 丢配置是真问题，改名字等于把 bug 藏起来）。
+    ///
+    /// # 为什么 panic hook 里必须用 `flush_saves_for_panic()` 而不是 `flush_saves()`
+    ///
+    /// `flush_saves()` 会阻塞在 `SLOT` 锁上并无限等写盘线程；而 panic 完全可能
+    /// 就发生在正攥着那把锁的帧里（`save_deferred` / `writer_loop` 内部），
+    /// 同一线程再 `lock()` 一次 = **永久死锁**，进程既不退出也不 abort。
+    /// 那比丢掉 200ms 的配置严重得多。详见 `config.rs::flush_saves_for_panic`。
+    ///
+    /// 漏掉的症状：新进程起来读的是 200ms 前的旧配置，用户刚点的设置没了，
+    /// 而且界面上一切正常、零报错。
+    #[test]
+    fn 退出路径必须flush待写配置() {
+        let main_src = code_of(include_str!("main.rs"));
+        let upd_src = code_of(include_str!("update_cmds.rs"));
+        let t_src = code_of(include_str!("t.rs"));
+        let cfg_src = code_of(include_str!("config.rs"));
+
+        // ① shutdown_common：必须 flush，且在函数体里。
+        let fn_pos = main_src
+            .find("fn shutdown_common()")
+            .expect("找不到 shutdown_common");
+        let body = &main_src[fn_pos..];
+        // 取到下一个顶层 `}` 为止（函数体结束）。
+        let body_end = body.find("\n}\n").unwrap_or(body.len());
+        assert!(
+            body[..body_end].contains("flush_saves()"),
+            "`shutdown_common` 必须调 `flush_saves()` —— \
+             异步去抖写盘意味着最后一次改动可能还在槽里等 200ms，不 flush 就退进程等于丢掉它"
+        );
+
+        // ② 更新并重启那条：必须 flush，而且必须在 spawn 新进程之前。
+        let flush_pos = upd_src
+            .find("config::flush_saves()")
+            .expect("update_cmds.rs 里必须有一处 flush_saves（更新并重启那条路径）");
+        let spawn_pos = upd_src
+            .find("cmd.spawn()")
+            .expect("update_cmds.rs 里应当能找到重启用的 cmd.spawn()");
+        assert!(
+            flush_pos < spawn_pos,
+            "`flush_saves()` 必须写在 `cmd.spawn()` **之前** —— \
+             新进程起来第一件事就是读 config.json，晚一步写的就是旧配置"
+        );
+
+        // ③ panic hook（v3.0.6 新增）：两个 hook 都必须 flush，而且必须是
+        //    **不阻塞**的那个变体。
+        for (fname, src) in [("main.rs", &main_src), ("t.rs", &t_src)] {
+            let hook_pos = src
+                .find("std::panic::set_hook")
+                .unwrap_or_else(|| panic!("{fname} 里找不到 std::panic::set_hook"));
+            /* hook 是一个闭包，收尾是 `}));`（`set_hook(Box::new(|info| { … }))`）。
+             * 取**第一个** `}));` —— 两个文件里 hook 体内部都没有更早的 `}));`
+             * （`message_box(...)` 收尾是 `);`，`log_sync(...)` 也是）。
+             *
+             * ⚠ 不能用固定字节偏移截断：源码里有中文（3 字节 UTF-8），
+             * 偏移落在字符中间会直接 panic。 */
+            let tail = &src[hook_pos..];
+            let hook_end = tail.find("}));").unwrap_or(tail.len());
+            let hook_body = &tail[..hook_end];
+            assert!(
+                hook_body.contains("flush_saves_for_panic()"),
+                "{fname} 的 panic hook 必须调 `config::flush_saves_for_panic()` —— \
+                 用户刚点完设置就 panic 的话，那份改动还在 200ms 去抖窗口里，\
+                 不 flush 就随进程一起没了"
+            );
+            assert!(
+                !hook_body.contains("flush_saves();")
+                    && !hook_body.contains("config::flush_saves()"),
+                "{fname} 的 panic hook **不能**用阻塞版 `flush_saves()` —— \
+                 它会 `lock()` 那把 `SLOT` 锁并无限等写盘线程，而 panic 可能就发生在\
+                 攥着那把锁的帧里，同一线程再 lock 一次 = 永久死锁（进程挂死，比丢配置更糟）"
+            );
+        }
+
+        // ④ panic 版 flush 自己必须真的是"不阻塞 + 有上限"的（v3.0.6 新增）。
+        //    否则上面 ③ 只是断言了"调了某个函数"，那个函数完全可以是阻塞版。
+        let panic_fn_pos = cfg_src
+            .find("pub fn flush_saves_for_panic()")
+            .expect("config.rs 里必须有 `pub fn flush_saves_for_panic()`（panic 现场专用）");
+        let panic_tail = &cfg_src[panic_fn_pos..];
+        let panic_end = panic_tail.find("\n}\n").unwrap_or(panic_tail.len());
+        let panic_body = &panic_tail[..panic_end];
+        assert!(
+            panic_body.contains("SLOT.try_lock()"),
+            "`flush_saves_for_panic` 必须用 `try_lock()` —— 拿不到锁就放弃这次 flush，\
+             绝不能阻塞（panic 现场阻塞 = 进程挂死）"
+        );
+        assert!(
+            panic_body.contains("wait_timeout"),
+            "`flush_saves_for_panic` 必须用 `wait_timeout` 给等待封顶 —— \
+             写盘线程自己卡住时不能无限等"
+        );
+        assert!(
+            panic_body.contains("IS_WRITER"),
+            "`flush_saves_for_panic` 必须先判 `IS_WRITER` —— 写盘线程自己 panic 时\
+             等自己写完是死锁"
+        );
     }
 }
 
@@ -17713,7 +18591,15 @@ mod tests {
                 let mut c = st().cfg.lock().unwrap();
                 c.fav_panel_sizes.insert("_root".into(), vec![900.0, 1200.0]);
                 c.last_engine = Some("Google".into());
-                config::save(&c);
+                /* ⚠ v3.0.5：以前这里丢掉返回值。测试里丢返回值比生产代码更糟 ——
+                 * 保存失败时后面那句 `!changed_since_last_backup()` 照样成立（因为
+                 * 压根没写盘、指纹没变），测试**绿着**，而它本该验的"改了界面状态
+                 * 也会落盘"这件事根本没发生。断言出来才能一眼看出是存档坏了，
+                 * 而不是去怀疑 `changed_since_last_backup` 的逻辑。 */
+                assert!(
+                    config::save(&c),
+                    "测试前置条件：这次保存必须成功，否则后面断言的是一份没落盘的配置"
+                );
             }
             touch_config_in_future(60);
             assert!(
@@ -17725,7 +18611,13 @@ mod tests {
             {
                 let mut c = st().cfg.lock().unwrap();
                 c.bar_list.push("DeepSeek".into());
-                config::save(&c);
+                // ⚠ v3.0.5：同上 —— 保存失败时后面那句「必须判成改了」会因为
+                // 磁盘上还是旧内容而**失败**，但错因会被误读成"指纹算法漏判"。
+                // 这里先把它钉住，报错才指向真正的原因。
+                assert!(
+                    config::save(&c),
+                    "测试前置条件：这次保存必须成功，否则后面断言的是一份没落盘的配置"
+                );
             }
             touch_config_in_future(120);
             assert!(

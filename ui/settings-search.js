@@ -2,8 +2,9 @@
 /* 设置页搜索索引（v2.23.101 从 settings.js 拆出）                       */
 /*                                                                    */
 /* 只负责"把 .row / 动作扫成条目"：分页名、动作表、索引构建。            */
-/* 状态（findIndex、findCursor）和绑定/跳转交互仍留在 settings.js。      */
-/* buildIndex 的 pyInitialsOf 由调用方传入（settings.js 持有）。         */
+/* 运行时状态（findIndex / findCursor）、绑定、跳转、高亮**也都在这里**   */
+/* （v2.23.107 起），settings.js 只通过 `QSSearch.bind(deps)` 注入     */
+/* 它需要的 $ / gotoPane / invoke / pyInitialsOf 四个依赖。             */
 /* ================================================================== */
 
 window.QSSearch = (function () {
@@ -187,6 +188,35 @@ function bind(deps) {
         findCursor = -1;
     };
 
+    /** 命中列表：**排序 + 截断到前 20 条**之后的那一份。
+     *
+     * ⚠ v3.0.5：`paint()` 和 Enter 分支**必须共用这一份**。
+     *
+     * 以前 Enter 分支自己重算了一遍 `idx.filter((it) => matches(it, q))` ——
+     * 既**没排序**也**没截断**，而 `findCursor` 是按**画出来的那份**
+     * （排序 + 前 20）计的号。于是"按 ↓ 选到第 3 条再回车"跳到的是
+     * 未排序全量列表里的第 3 条，跟屏幕上高亮的那条八竿子打不着
+     * —— 这就是"设置搜索回车跳错条目"的直接原因。
+     *
+     * 排序口径（v2.23.107 定下的，别改）：标题里直接包含查询串的最相关，
+     * 其次正文包含，最后才是拼音命中。不排的话"zdsq"这种拼音查询会把
+     * 一堆正文里恰好包含 z…d… 的行排在前面。
+     */
+    const computeHits = (q) => {
+        const idx = findIndex || (findIndex || (findIndex = buildIndex(pyInitialsOf)));
+        const score = (it) => {
+            if (it.label.replace(/\s+/g, '').toLowerCase().includes(q)) return 0;
+            if (it.body.replace(/\s+/g, '').toLowerCase().includes(q)) return 1;
+            return 2;
+        };
+        return idx
+            .map((it, i) => ({ it, i }))
+            .filter(({ it }) => matches(it, q))
+            .sort((a, b) => score(a.it) - score(b.it) || a.i - b.i)
+            .slice(0, 20)
+            .map(({ it }) => it);
+    };
+
     const paint = () => {
         const q = String(input.value || '').replace(/\s+/g, '').toLowerCase();
         list.textContent = '';
@@ -195,20 +225,7 @@ function bind(deps) {
             paintRecent();
             return;
         }
-        const idx = findIndex || (findIndex || (findIndex = buildIndex(pyInitialsOf)));
-        /* 排序：标题里直接包含查询串的最相关，其次正文包含，最后才是拼音命中。
-         * 不排的话"zdsq"这种拼音查询会把一堆正文里恰好包含 z…d… 的行排在前面。 */
-        const score = (it) => {
-            if (it.label.replace(/\s+/g, '').toLowerCase().includes(q)) return 0;
-            if (it.body.replace(/\s+/g, '').toLowerCase().includes(q)) return 1;
-            return 2;
-        };
-        const hits = idx
-            .map((it, i) => ({ it, i }))
-            .filter(({ it }) => matches(it, q))
-            .sort((a, b) => score(a.it) - score(b.it) || a.i - b.i)
-            .slice(0, 20)
-            .map(({ it }) => it);
+        const hits = computeHits(q);
         if (!hits.length) {
             const d = document.createElement('div');
             d.className = 'find-empty';
@@ -286,9 +303,10 @@ function bind(deps) {
             items[findCursor].scrollIntoView({ block: 'nearest' });
         } else if (e.key === 'Enter') {
             e.preventDefault();
-            const idx = findIndex || (findIndex || (findIndex = buildIndex(pyInitialsOf)));
+            /* ⚠ v3.0.5：必须走 `computeHits`（排序 + 截断），不能自己 filter ——
+             * `findCursor` 是按画出来的那份计号的，见 `computeHits` 的注释。 */
             const q = String(input.value || '').replace(/\s+/g, '').toLowerCase();
-            const hits = idx.filter((it) => matches(it, q));
+            const hits = computeHits(q);
             const pick = hits[Math.max(0, findCursor)];
             if (pick) findPick(pick);
         }

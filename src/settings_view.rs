@@ -2,6 +2,26 @@
 //!
 //! 把 `config::Config` 投影成前端 `CONF` 需要的 JSON：只读，不锁、不落盘。
 //! `config_view()` / `defaults_view()` 两个命令仍留 main，共用这一份实现。
+//!
+//! # v3.0.5：按窗口脱敏
+//!
+//! `config_view_of` 产出的那份是**全量**视图 —— 备份 / 导出 / 恢复 / 设置页
+//! 都要它（备份里本来就该有 Key 和密码，否则换机器恢复不回来）。
+//!
+//! 但它同时也是**配置广播**和 `get_config` 的返回值，而那两条路要发给全部
+//! 12 个窗口：横条、OCR 结果窗、翻译窗、二维码窗、图标编辑器、锁屏、更新窗、
+//! 框选窗、提示条、网格预览 —— 这些窗口**没有一个**需要 OCR Key、WebDAV 密码、
+//! GitHub 令牌或备份密码，却每一个都拿到了一份明文。任何页面只要打一句
+//! `JSON.stringify(window.CONF)` 就能把它们全带走（DevTools、截图、崩溃上报、
+//! 第三方脚本……）。
+//!
+//! 所以新增 `mask_credentials` / `drop_heavy` 两步收口：
+//!
+//! * `mask_credentials`：凭据换成空串，另附 `xxxSet` 布尔告诉前端"到底填没填"
+//!   （翻译窗的"缺 Key / 缺密钥"提示靠它，不能因为脱敏就误报）；
+//! * `drop_heavy`：`dirIcons`（icons 目录扫出来的默认图，上限 6 MB data URL）
+//!   和 `favorites`（收藏树，里面也塞 data URL）只有**横条**和**设置页**真的
+//!   会读，其余 10 个窗口发了纯属浪费 —— 每次广播多序列化 6 MB。
 
 use crate::{config, ocr_engines, trans_engines};
 use serde_json::{json, Map, Value};
@@ -84,10 +104,10 @@ pub(crate) fn config_view_of(cfg: &config::Config) -> Value {
         "builtAt": config::BUILT_AT,
         // 调试构建标记：QS_DEBUG=1 时前端会打开自动化用的坐标上报等辅助逻辑。
         // 正式启动不会带上，前端那条路也就永不执行。
-        "debug": std::env::var("QS_DEBUG").map(|v| v == "1").unwrap_or(false),
+        "debug": crate::win::test_escape_flag("QS_DEBUG"),
         // 内建自检开关：QS_SELFTEST=1 时设置页会自己把真实控件点一遍并上报结果，
         // 用于开发期真机验证。正式启动不带。
-        "selftest": std::env::var("QS_SELFTEST").map(|v| v == "1").unwrap_or(false),
+        "selftest": crate::win::test_escape_flag("QS_SELFTEST"),
         "triggerSelect": cfg.trigger_select,
         "triggerCopy": cfg.trigger_copy,
         "notifyFeature": cfg.notify_feature,
@@ -291,5 +311,303 @@ pub(crate) fn config_view_of(cfg: &config::Config) -> Value {
         // 前端据此决定"清除密码"那颗按钮要不要亮。
         "startupPasswordSet": !cfg.startup_password_hash.is_empty(),
     })
+}
+
+/* ───────────────────────── v3.0.5：按窗口脱敏 ───────────────────────── */
+
+/// 顶层标量凭据：脱敏后发空串，另附 `<键名>Set` 布尔。
+///
+/// # v3.0.6：把 `webdavUser` 加进来了
+///
+/// v3.0.5 的理由是"`webdavUser` 只是用户名，不构成'拿到就能登进去'的凭据"，
+/// 这个判断在**纯密码语义**下没错，但漏了一点：WebDAV 用的是 **Basic auth**，
+/// 用户名和密码是**成对**构成身份的一等公民 —— 拿到「用户名 + 服务器地址」
+/// 就等于拿到账号标识，剩下的攻击面是针对性的钓鱼 / 撞库 / 冒充客服，
+/// 而 `webdavUrl` 本来就在配置里明文躺着（它是功能字段，11 个窗口的
+/// 「云同步」状态判断要读，抹不得）。
+///
+/// 也就是说：**单看 `webdavUser` 不是凭据，但「`webdavUser` + 已明文的
+/// `webdavUrl`」就是账号标识**。QA 的裁定是收紧，这里照办。
+///
+/// 回归风险已逐点核过（全部零命中）：
+///   · `ui/` 全仓 grep `webdavUser` → 只命中 `ui/settings.html`（输入框定义）
+///     和 `ui/settings.js`（`TEXTS` 里的 `['w-webdavUser', 'webdavUser']` 绑定
+///     + `refreshWdPreview` 只读 `w-webdavUrl`，**不读 user**）；
+///   · `set_setting` / `set_settings` 的全部调用点里没有一处写 `webdavUser`
+///     （`settings-card-reset.js` 的 `keysOf` 只收 `^s-` 前缀的 range /
+///     checkbox，`w-webdavUser` 是 `w-` 前缀的 text，天然被排除）；
+///   · `settings_apply.rs::apply_view`（导入配置）对 `webdavUser` 是
+///     **空值不覆盖**（`if !x.trim().is_empty()`），所以即便有窗口把它当空串
+///     传回来也不会把真值抹掉；
+///   · 导出 / 备份 / 云同步那几条路走的是**裸** `config_view()`（`main.rs:4699`、
+///     `export_cmds.rs:60/445`），根本不经过 `mask_credentials`，
+///     所以导出的文件里仍然带着真用户名 —— 脱敏只影响 11 个窗口的 JS 上下文。
+const CRED_FIELDS: &[&str] = &[
+    "ocrKey",
+    "ocrSecret",
+    "backupPassword",
+    "webdavUser",
+    "webdavPass",
+    "githubToken",
+];
+
+/// 按引擎分组的凭据（每家一个 `{key, secret, base, model}`）。
+///
+/// 脱敏只动 `key` / `secret`：`base` / `model` 不是凭据，而翻译窗的
+/// `paneModel()` / `readyHint()` 要靠它们判断"缺模型 / 缺接口地址"，
+/// 抹掉会把提示变成瞎报。
+const CRED_MAPS: &[&str] = &["ocrCreds", "transCreds"];
+
+/// 只有设置页能拿到明文凭据。
+///
+/// 依据：`ocrKey` / `ocrSecret` / `ocrCreds` / `backupPassword` / `webdavUser` /
+/// `webdavPass` / `githubToken` / `transCreds` 全仓 grep 只命中
+///
+/// * `ui/settings.html`（输入框定义）
+/// * `ui/settings.js`（读写）
+/// * `ui/trans.html`（**只读** —— `paneModel` / `readyHint` 拿"填没填"，
+///   改成读 `keySet` / `secretSet`，零回写）
+///
+/// 其余 11 个窗口连读都不读。`set_setting` 的调用点也逐个核过：
+/// `bar.js`（`pickSize` / `favPanelSizes`）、`settings-card-reset.js`
+/// （`keysOf` 只收 `^s-` 前缀的 range / checkbox）、`trans.html`（`transTarget`）
+/// —— **没有任何非 settings 窗口会把空串当"用户清空"写回去**，
+/// 这也是这次脱敏唯一的回归风险点。
+pub(crate) fn label_wants_credentials(label: &str) -> bool {
+    label == "settings"
+}
+
+/// 只有横条和设置页需要重字段。
+///
+/// 依据（逐个调用点核过）：
+///
+/// * `dirIcons` ← `qsDirIconFor()` ← `bar.js:157` / `settings.js:100,168,7055`
+///   / `shared.js:129`（在 `qsAppIconNode` 内）；`qsAppIconNode` 又只被
+///   `bar.js` / `settings.js` 调；`bar-panel-lazy.js:388` 也在 index.html 里。
+/// * `favorites` ← `qsFavGroups()` / `qsFavFindGroup()` / `qsFavIconNode()` /
+///   `qsDisplayName()` —— 调用者同样只有 `bar.js` / `settings.js`。
+///
+/// `gridpreview.html` 只引 `i18n.js` + `i18n.en.js`，没有 `shared.js`、没有 IPC，
+/// 数据全靠父页面 postMessage 递 `it.iconHtml`，零 `CONF` 访问。
+pub(crate) fn label_wants_heavy(label: &str) -> bool {
+    label == "bar" || label == "settings"
+}
+
+/// 把凭据换成空串，并补上 `xxxSet` / `keySet` / `secretSet`。
+///
+/// ⚠ **不是幂等的**：第二次调用会把已经清空的字段判成"没填"，
+/// `xxxSet` 从 `true` 翻成 `false`。所以 `broadcast()` 里必须
+/// 「先序列化设置页那份 → 再 mask 一次 → 序列化横条那份 → 再 drop_heavy
+/// → 序列化精简那份」，一条线上只走一遍，别重复调。
+pub(crate) fn mask_credentials(v: &mut Value) {
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+    for k in CRED_FIELDS {
+        let set = obj
+            .get(*k)
+            .and_then(|x| x.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        obj.insert((*k).to_string(), Value::String(String::new()));
+        obj.insert(format!("{k}Set"), Value::Bool(set));
+    }
+    for k in CRED_MAPS {
+        let Some(Value::Object(m)) = obj.get_mut(*k) else {
+            continue;
+        };
+        for e in m.values_mut() {
+            let Some(eo) = e.as_object_mut() else {
+                continue;
+            };
+            let key_set = eo
+                .get("key")
+                .and_then(|x| x.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            let secret_set = eo
+                .get("secret")
+                .and_then(|x| x.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            eo.insert("key".to_string(), Value::String(String::new()));
+            eo.insert("secret".to_string(), Value::String(String::new()));
+            eo.insert("keySet".to_string(), Value::Bool(key_set));
+            eo.insert("secretSet".to_string(), Value::Bool(secret_set));
+        }
+    }
+}
+
+/// 摘掉重字段：`dirIcons` 换成空对象、`favorites` 换成空数组。
+///
+/// ⚠ 保持**类型**不变（`{}` / `[]` 而不是删键）：前端有一堆
+/// `Array.isArray(CONF.favorites)` / `CONF.dirIcons && ...` 的判断，
+/// 键消失会走到"undefined"分支，改成空容器则一律走"没有"的正常路径。
+pub(crate) fn drop_heavy(v: &mut Value) {
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+    obj.insert("dirIcons".to_string(), Value::Object(Map::new()));
+    obj.insert("favorites".to_string(), Value::Array(Vec::new()));
+}
+
+/// 按窗口 label 裁剪一份**全量**视图（`get_config` 用）。
+///
+/// `broadcast()` 不走这里：它要把同一份 `Value` 连续削成三种形状、
+/// 每种只序列化一次（见 `main.rs::broadcast` 的注释），所以那里直接调
+/// `mask_credentials` / `drop_heavy`。
+pub(crate) fn redact_view_for(v: &mut Value, label: &str) {
+    if !label_wants_credentials(label) {
+        mask_credentials(v);
+    }
+    if !label_wants_heavy(label) {
+        drop_heavy(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 造一份"每样凭据都填了"的配置。
+    fn cfg_with_creds() -> config::Config {
+        let mut c = config::Config::default();
+        c.ocr_key = "OCR-KEY-PLAINTEXT".into();
+        c.ocr_secret = "OCR-SECRET-PLAINTEXT".into();
+        c.backup_password = "BACKUP-PW-PLAINTEXT".into();
+        c.webdav_pass = "WEBDAV-PW-PLAINTEXT".into();
+        /* v3.0.6：`webdavUser` 也算凭据了（Basic auth 下「用户名 + 明文 URL」
+         * 就是账号标识，见 `CRED_FIELDS` 的 doc）。这里造一个**像真账号**的值，
+         * 让下面「整份 JSON 里不许出现任何一段明文凭据」那条兜底断言能抓住漏网。 */
+        c.webdav_user = "WEBDAV-USER-PLAINTEXT".into();
+        c.github_token = "GH-TOKEN-PLAINTEXT".into();
+        // 引擎级凭据：挑注册表里真实存在的头两家，免得以后改名把测试带崩。
+        let oid = ocr_engines::ENGINES[0].id;
+        c.ocr_keys.insert(oid.to_string(), "OCR-ENGINE-KEY".into());
+        c.ocr_secrets
+            .insert(oid.to_string(), "OCR-ENGINE-SECRET".into());
+        c.ocr_bases.insert(oid.to_string(), "https://ocr.example".into());
+        c.ocr_models.insert(oid.to_string(), "ocr-model-x".into());
+        let tid = trans_engines::ENGINES[0].id;
+        c.trans_keys.insert(tid.to_string(), "TRANS-ENGINE-KEY".into());
+        c.trans_secrets
+            .insert(tid.to_string(), "TRANS-ENGINE-SECRET".into());
+        c.trans_bases
+            .insert(tid.to_string(), "https://trans.example".into());
+        c.trans_models.insert(tid.to_string(), "trans-model-x".into());
+        c
+    }
+
+    #[test]
+    fn 设置窗口拿到明文凭据() {
+        let mut v = config_view_of(&cfg_with_creds());
+        redact_view_for(&mut v, "settings");
+        assert_eq!(v["ocrKey"], json!("OCR-KEY-PLAINTEXT"));
+        assert_eq!(v["ocrSecret"], json!("OCR-SECRET-PLAINTEXT"));
+        assert_eq!(v["backupPassword"], json!("BACKUP-PW-PLAINTEXT"));
+        assert_eq!(v["webdavUser"], json!("WEBDAV-USER-PLAINTEXT"));
+        assert_eq!(v["webdavPass"], json!("WEBDAV-PW-PLAINTEXT"));
+        assert_eq!(v["githubToken"], json!("GH-TOKEN-PLAINTEXT"));
+        let tid = trans_engines::ENGINES[0].id;
+        assert_eq!(v["transCreds"][tid]["key"], json!("TRANS-ENGINE-KEY"));
+        assert_eq!(v["transCreds"][tid]["secret"], json!("TRANS-ENGINE-SECRET"));
+    }
+
+    #[test]
+    fn 非设置窗口拿不到明文凭据但知道填没填() {
+        let cfg = cfg_with_creds();
+        let oid = ocr_engines::ENGINES[0].id;
+        let tid = trans_engines::ENGINES[0].id;
+        /* 12 个 label 里除 settings 之外的 11 个，一个都不能漏。
+         * 这份名单和 main.rs::broadcast 的 CFG_TARGETS 必须一致 ——
+         * 以后新加窗口时两边都要看一眼。 */
+        for label in [
+            "bar", "ocr", "trans", "qr", "qrgen", "iconedit", "lock", "update", "picker", "toast",
+            "gridpreview",
+        ] {
+            let mut v = config_view_of(&cfg);
+            redact_view_for(&mut v, label);
+
+            for k in CRED_FIELDS {
+                assert_eq!(v[*k], json!(""), "{label} 的 {k} 必须是空串");
+                assert_eq!(v[format!("{k}Set")], json!(true), "{label} 的 {k}Set 必须为 true");
+            }
+            for (map, id) in [("ocrCreds", oid), ("transCreds", tid)] {
+                assert_eq!(v[map][id]["key"], json!(""), "{label} 的 {map}.key 必须为空");
+                assert_eq!(v[map][id]["secret"], json!(""), "{label} 的 {map}.secret 必须为空");
+                assert_eq!(v[map][id]["keySet"], json!(true), "{label} 的 {map}.keySet");
+                assert_eq!(
+                    v[map][id]["secretSet"],
+                    json!(true),
+                    "{label} 的 {map}.secretSet"
+                );
+            }
+            /* 脱敏不能误伤非凭据字段：翻译窗的 paneModel / readyHint 要用。 */
+            assert_eq!(v["transCreds"][tid]["model"], json!("trans-model-x"));
+            assert_eq!(v["transCreds"][tid]["base"], json!("https://trans.example"));
+            assert_eq!(v["ocrCreds"][oid]["model"], json!("ocr-model-x"));
+
+            /* 整份 JSON 里不许再出现任何一段明文凭据 —— 逐字段 assert 之外
+             * 再兜一层，防止以后有人往视图里加了新凭据字段却忘了进 CRED_FIELDS。 */
+            let dump = v.to_string();
+            for secret in [
+                "OCR-KEY-PLAINTEXT",
+                "OCR-SECRET-PLAINTEXT",
+                "BACKUP-PW-PLAINTEXT",
+                "WEBDAV-USER-PLAINTEXT",
+                "WEBDAV-PW-PLAINTEXT",
+                "GH-TOKEN-PLAINTEXT",
+                "OCR-ENGINE-KEY",
+                "OCR-ENGINE-SECRET",
+                "TRANS-ENGINE-KEY",
+                "TRANS-ENGINE-SECRET",
+            ] {
+                assert!(!dump.contains(secret), "{label} 的配置里漏出了 {secret}");
+            }
+        }
+    }
+
+    #[test]
+    fn 没填的凭据报告为未设置() {
+        let mut v = config_view_of(&config::Config::default());
+        redact_view_for(&mut v, "ocr");
+        for k in CRED_FIELDS {
+            assert_eq!(v[format!("{k}Set")], json!(false), "{k}Set 应为 false");
+        }
+        let tid = trans_engines::ENGINES[0].id;
+        assert_eq!(v["transCreds"][tid]["keySet"], json!(false));
+        assert_eq!(v["transCreds"][tid]["secretSet"], json!(false));
+    }
+
+    #[test]
+    fn 重字段只给横条和设置页() {
+        let mut c = config::Config::default();
+        c.favorites = vec![config::FavGroup {
+            id: "g1".into(),
+            name: "常用".into(),
+            ..Default::default()
+        }];
+        let base = config_view_of(&c);
+        assert!(base["favorites"].as_array().is_some_and(|a| a.len() == 1));
+
+        for label in ["bar", "settings"] {
+            let mut v = config_view_of(&c);
+            redact_view_for(&mut v, label);
+            assert_eq!(v["favorites"].as_array().map(|a| a.len()), Some(1), "{label} 要留收藏");
+        }
+        for label in [
+            "ocr", "trans", "qr", "qrgen", "iconedit", "lock", "update", "picker", "toast",
+            "gridpreview",
+        ] {
+            let mut v = config_view_of(&c);
+            redact_view_for(&mut v, label);
+            assert_eq!(v["favorites"], json!([]), "{label} 不该拿到收藏");
+            assert_eq!(v["dirIcons"], json!({}), "{label} 不该拿到 dirIcons");
+            /* 键必须还在（只是空的）：前端一堆 `Array.isArray(CONF.favorites)`
+             * 和 `CONF.dirIcons && ...`，删键会走到 undefined 分支。 */
+            assert!(v.get("favorites").is_some());
+            assert!(v.get("dirIcons").is_some());
+        }
+    }
 }
 

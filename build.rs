@@ -20,6 +20,39 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+/// 打包进 `ui.bundle` 时要**跳过**的相对路径（v3.0.5）。
+///
+/// 目前只有一条：`data/engines.json.gz`。
+///
+/// # 为什么它不该在仓库里
+///
+/// `src/engines.rs` 用 `include_bytes!` 嵌的是 **gzip 压缩后**的引擎表（原文
+/// 223 KB，直接 `include_str!` 会让 exe 的 `.rdata` 涨约 190 KB）。以前这个
+/// `.gz` 是**手工提交**在 `ui/data/` 里的 —— 于是引擎表有了**两个真相源**：
+/// `engines.json`（前端 `bar.js` / `settings.js` 读 `iconFile` 那份）和
+/// `engines.json.gz`（Rust 侧读 URL / 分类那份）。
+///
+/// 两个文件必然漂移，而且**漂移方向对用户是坏的**：上一轮审查实测
+/// `engines.json` 里 Apache Issues 的地址被写成了
+/// `.../secure/QuickAchieve.jspa`（本软件名被替换进了 URL），而 `.gz` 里是
+/// 正确的 `.../secure/QuickSearch.jspa` —— 前端按 json 拼出来的链接是 404，
+/// Rust 侧却是对的。同一份数据、两个答案。
+///
+/// # 为什么改成构建期产物
+///
+/// `.gz` 现在由 `build.rs` 从 `engines.json` 生成到 `OUT_DIR`，`engines.rs`
+/// 用 `include_bytes!(concat!(env!("OUT_DIR"), "/engines.json.gz"))` 取。
+/// 仓库里只留 `engines.json` 一份真相源，改引擎只要改它。
+///
+/// ⚠ **不要**为了"省掉构建期压缩"改成 `include_str!("../ui/data/engines.json")`：
+/// 那样 exe 的 `.rdata` 会涨约 190 KB，而构建期 gzip 一次只要几毫秒。
+///
+/// ⚠ 这条排除同时覆盖 `ui/`（minify 失败时的原样内嵌路径）和 `OUT_DIR/ui-min`
+/// （minify 成功时的路径）—— `walk` 对两者一视同仁地按相对路径过滤。
+/// 顺带说明：minify 脚本对 `.json` 是**原样拷贝**的，所以两边内容一致，
+/// 过滤掉不会造成"两种内嵌结果不同"。
+const BUNDLE_EXCLUDE: &[&str] = &["data/engines.json.gz"];
+
 fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for ent in rd.flatten() {
@@ -29,10 +62,41 @@ fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
         } else if p.is_file() {
             if let Ok(rel) = p.strip_prefix(base) {
                 let rel = rel.to_string_lossy().replace('\\', "/");
+                if BUNDLE_EXCLUDE.contains(&rel.as_str()) {
+                    continue;
+                }
                 out.push((rel, p));
             }
         }
     }
+}
+
+/// 由 `ui/data/engines.json` 生成 `OUT_DIR/engines.json.gz`（v3.0.5）。
+///
+/// 见 `BUNDLE_EXCLUDE` 的注释：`.gz` 不再是仓库里手工提交的产物，而是这里
+/// 现压出来的 —— 引擎表从此只有 `engines.json` 一个真相源。
+///
+/// ⚠ 源文件**永远**读工作区的 `ui/data/engines.json`，不走 minify 出来的
+/// `OUT_DIR/ui-min`：minify 对 `.json` 本来就是原样拷贝，但构建脚本不该依赖
+/// "node 装没装"这种环境差异来决定引擎表的内容。
+fn build_engines_gz(out_dir: &Path) {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("ui")
+        .join("data")
+        .join("engines.json");
+    println!("cargo:rerun-if-changed=ui/data/engines.json");
+    let raw = std::fs::read(&src)
+        .unwrap_or_else(|e| panic!("读 {} 失败：{e}（引擎表是构建必需项，不能降级）", src.display()));
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(&raw).expect("压缩引擎表失败");
+    let gz = enc.finish().expect("压缩引擎表失败");
+    let dst = out_dir.join("engines.json.gz");
+    std::fs::write(&dst, &gz).expect("写 engines.json.gz 失败");
+    println!(
+        "cargo:warning=引擎表已压缩内嵌：{:.1} KB → {:.1} KB",
+        raw.len() as f64 / 1024.0,
+        gz.len() as f64 / 1024.0
+    );
 }
 
 /// 这一版**被构建出来**的本地时间，形如 `2026-10-31 21:56:00`。
@@ -148,6 +212,8 @@ fn main() {
 
     // minify 到 OUT_DIR（不动工作区的 ui/）；node 不可用就原样内嵌。
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    // v3.0.5：引擎表的 .gz 改为构建期产物（见 `build_engines_gz` / `BUNDLE_EXCLUDE`）。
+    build_engines_gz(&out_dir);
     let min_dir = out_dir.join("ui-min");
     let _ = std::fs::remove_dir_all(&min_dir);
     let src_base = if try_minify(&base, &min_dir) {

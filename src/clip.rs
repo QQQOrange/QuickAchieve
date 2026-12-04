@@ -1164,7 +1164,7 @@ mod tests {
         /// 进场。备份不到（剪贴板被别的进程长期占着）就返回 `None` ——
         /// 这时**不要**跑用例：我们没法保证"用完还回去"。
         fn acquire() -> Option<Self> {
-            if matches!(std::env::var("QS_CLIP_TEST").as_deref(), Ok("0")) {
+            if matches!(crate::win::test_escape_hatch("QS_CLIP_TEST").as_deref(), Some("0")) {
                 println!("[SKIP] QS_CLIP_TEST=0 —— 真实剪贴板用例整组跳过（不碰用户剪贴板）");
                 return None;
             }

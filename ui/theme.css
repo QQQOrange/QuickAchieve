@@ -149,3 +149,62 @@
     --warn: #B26A00;
     --warn-bg: rgba(214, 138, 10, .11);
 }
+
+/* ══════════════════════════════════════════════════════════════════════
+ * v3.0.5：全局「减少动态效果」（prefers-reduced-motion）
+ *
+ * # 为什么放在 theme.css
+ *
+ * 13 个窗口全部引这一份（实测：gridpreview / iconedit / index / lock / ocr /
+ * picker / qr / qrgen / region / settings / toast / trans / update），
+ * 而以前只有 bar.css（面板升起 / 横条入场）和 settings.css（r75）各自写了
+ * 一小块 —— 其余 11 个窗口完全不理系统这个开关。开了「减少动态效果」的用户
+ * （前庭敏感 / 晕动症）照样要在锁屏窗看抖动、在 OCR 窗看扫描光带、在翻译窗
+ * 看结果淡入。
+ *
+ * # 闸门什么
+ *
+ * 位移 / 淡入 / 抖动 / 扫描这一类**装饰性**动效一律压掉：
+ *   · `animation-duration: .001ms` + `animation-iteration-count: 1`
+ *     —— 动画"跑完一次、几乎零耗时"，元素直接落到终态（业界通用配方，
+ *     比 `animation: none` 稳：后者会连带把 `animation-fill-mode` 也清掉，
+ *     某些靠终态定型的元素会闪回初始样式）；
+ *   · `transition-duration: .001ms` —— 悬停 / 展开不再有滑过去的过渡；
+ *   · `scroll-behavior: auto` —— 搜索命中后不再平滑滚动（`settings-search.js`
+ *     的 `reveal()` 用的就是 `behavior: 'smooth'`）。
+ *
+ * # ⚠ 硬性排除：加载转圈**不能**压
+ *
+ * `.rb-chip.st-running .rb-dot`（`rb-spin .7s`）是 OCR 结果窗里
+ * 「识别中」**唯一**的持续信号 —— 压掉之后用户看到的是一颗静止的圆点，
+ * 完全分不清"还在识别"和"已经卡死了"，只能干等或者乱点。
+ * 同理 `.btn .spinner`（`ocr-spin` / `ie-spin` / `trans-spin`，三家都是 .8s）
+ * 是「正在请求」的信号。
+ *
+ * 所以下面单独把这两类的 duration / iteration-count **恢复**回来。
+ * 选择器特异性（(0,3,0) / (0,2,0)）高于 `*`（(0,0,0)），两边都带
+ * `!important` 时按特异性取胜 —— 与 `theme.css` 和各页 `<style>` 的先后无关。
+ *
+ * ⚠ 以后新加转圈类动画时**必须**在这里补一条豁免，否则会跟着一起被压掉。
+ * ══════════════════════════════════════════════════════════════════════ */
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: .001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: .001ms !important;
+        scroll-behavior: auto !important;
+    }
+
+    /* 豁免 1：OCR 结果窗「识别中」那颗转圈（rb-spin .7s）。 */
+    .rb-chip.st-running .rb-dot {
+        animation-duration: .7s !important;
+        animation-iteration-count: infinite !important;
+    }
+
+    /* 豁免 2：按钮里的请求转圈（ocr.html / iconedit.html / trans.html 三家
+     * 都是 .8s linear infinite，类名统一为 `.btn .spinner`）。 */
+    .btn .spinner {
+        animation-duration: .8s !important;
+        animation-iteration-count: infinite !important;
+    }
+}

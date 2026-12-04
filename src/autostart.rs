@@ -290,8 +290,12 @@ fn value_name() -> String {
             return v.clone();
         }
     }
-    std::env::var("QS_AUTOSTART_VALUE")
-        .ok()
+    /* v3.0.6：这两个覆盖口改走逃生口门。
+     * 原本是裸读 `std::env::var` —— 意味着 release 版里任何人只要能给本进程
+     * 注入环境变量，就能把自启项写到**任意的值名 / 任务名**下（改掉用户既有
+     * 的自启注册表值，或让本软件以别的任务名注册，借此冒充别的程序）。
+     * `test_escape_hatch` 在 release 下恒 `None`，行为回落到默认常量。 */
+    crate::win::test_escape_hatch("QS_AUTOSTART_VALUE")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| RUN_VALUE.to_string())
@@ -310,8 +314,9 @@ fn task_name() -> String {
             return v.clone();
         }
     }
-    std::env::var("QS_AUTOSTART_TASK")
-        .ok()
+    /* 同 `value_name()`：任务名同样能让攻击者挑一个"看起来像别的程序"的名字
+     * 去注册计划任务，release 下必须恒为默认。 */
+    crate::win::test_escape_hatch("QS_AUTOSTART_TASK")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| TASK_NAME.to_string())
@@ -324,7 +329,8 @@ fn test_task_slot() -> &'static Mutex<Option<String>> {
 }
 
 fn skipped() -> bool {
-    std::env::var("QS_SKIP_AUTOSTART").map(|v| v == "1").unwrap_or(false)
+    /* ⚠ v3.0.6（M1）：同上。 */
+    crate::win::test_escape_flag("QS_SKIP_AUTOSTART")
 }
 
 /// 这是不是一个**测试 / 探针实例**（自动化脚本用 `QS_INSTANCE_TAG` 起的那一份）。

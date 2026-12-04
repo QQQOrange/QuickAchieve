@@ -23,16 +23,25 @@ for (const f of fs.readdirSync(srcDir).filter((n) => /\.rs$/.test(n)).sort()) {
     }
 }
 // 2) 前端调用的命令名
+//
+// ⚠ v3.0.5：以前只扫 `ui/`。但 `src/bridge.js` 是**注入到每个页面的运行时垫层**，
+// 它自己也 `invoke('__qs_window_op', …)` —— 而这条命令在 Rust 侧整整零实现了两
+// 年都没人发现（锁屏窗 / 更新窗因此拖不动，两处 `try/catch` 把"未知命令"吞了）。
+// 漏扫它，正是这个 bug 能活这么久的直接原因：门禁看不见的东西不会被拦。
 const uiDir = path.join(root,'ui');
 const files = fs.readdirSync(uiDir).filter(f=>/\.(js|html)$/.test(f));
 const used = new Map();
-for (const f of files) {
-  const s = fs.readFileSync(path.join(uiDir,f),'utf8');
+function scanFile(fullPath, tag) {
+  const s = fs.readFileSync(fullPath,'utf8');
   for (const m of s.matchAll(/invoke\(\s*['"]([a-zA-Z0-9_]+)['"]/g)) {
     if (!used.has(m[1])) used.set(m[1], new Set());
-    used.get(m[1]).add(f);
+    used.get(m[1]).add(tag);
   }
 }
+for (const f of files) scanFile(path.join(uiDir,f), 'ui/'+f);
+// 垫层：它不是页面，但没有它的话上面那条 `__qs_window_op` 就永远查不出来。
+const bridgePath = path.join(root,'src','bridge.js');
+if (fs.existsSync(bridgePath)) scanFile(bridgePath, 'src/bridge.js');
 const missing = [...used.keys()].filter(k=>!cmds.has(k)).sort();
 console.log('后端命令 ' + cmds.size + ' 个；前端 invoke 了 ' + used.size + ' 个不同命令');
 {

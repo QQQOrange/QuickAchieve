@@ -417,13 +417,21 @@ function paneModel(id) {
 }
 
 /** 没就绪时缺什么（注册表的 need_* + 用户已填的部分现算）。
- *  比干巴巴一个"未就绪"有用：用户一看就知道该去填哪一栏。 */
+ *  比干巴巴一个"未就绪"有用：用户一看就知道该去填哪一栏。
+ *
+ *  ⚠ v3.0.5：翻译窗**不是**设置页，Rust 侧从这一版起不再把明文 key / secret
+ *  发给它（`settings_view::mask_credentials`）—— 只发 `keySet` / `secretSet`
+ *  两个布尔。所以"填没填"必须读这两个新字段；再去读 `c.key` / `c.secret`
+ *  的话永远是空串，提示会变成"明明填了却说缺 Key"。
+ *  `base` / `model` 不是凭据，照旧发真值。 */
 function readyHint(id) {
     const r = REG[id];
     if (!r) return '未就绪';
     const c = (CONF && CONF.transCreds && CONF.transCreds[id]) || {};
-    const key = (c.key || '').trim();
-    const secret = (c.secret || '').trim();
+    // 兼容两种形状：settings 窗口拿到的旧形状（有真 key），其余窗口拿到脱敏形状。
+    const has = (setFlag, raw) => (typeof setFlag === 'boolean') ? setFlag : !!(raw || '').trim();
+    const key = has(c.keySet, c.key);
+    const secret = has(c.secretSet, c.secret);
     const base = (c.base || '').trim() || (r.base || '').trim();
     const model = (c.model || '').trim() || (r.model || '').trim();
     if (r.needKey && !key) return '缺 Key';

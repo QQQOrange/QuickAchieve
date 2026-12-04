@@ -325,7 +325,16 @@ $('dlLink').addEventListener('click', () => $('btnBrowser').click());
 /* 无边框窗口：空白处按下即拖动（和锁屏窗同一套做法） */
 document.addEventListener('mousedown', (e) => {
     if (e.target.closest('button, a, input, .notes')) return;
-    try { window.__TAURI__.window.getCurrentWindow().startDragging(); } catch (_) {}
+    /* ⚠ v3.0.6：以前是 `try { … } catch (_) {}` —— **同步 catch 接不住
+     * rejected Promise**。`startDragging()` 的回执要投到主线程，而拖动期间
+     * 主线程正占在 modal loop 里送不回来 → reject → unhandledrejection。
+     *
+     * 两条都留：外层 `try/catch` 接同步 throw，内层 `.catch()` 接 Promise 拒绝
+     * （锁屏窗同一处也改了）。 */
+    try {
+        const p = window.__TAURI__.window.getCurrentWindow().startDragging();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) {}
 });
 
 listen('qs://update', (ev) => {

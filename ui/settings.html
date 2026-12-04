@@ -3021,6 +3021,25 @@
 
             <div class="preview" id="wdPreview" hidden></div>
 
+            <!-- ⚠ v3.0.5：明文传输警告。地址是 http:// 时显示（由 settings.js 的
+                 syncWdPlainWarn() 切 hidden）。为什么必须提示：后端 webdav::auth_header
+                 发的是 `Basic base64(账号:密码)`，base64 **不是加密** —— 明文 http 下
+                 账号密码在链路上裸奔，同网段的任何人、运营商、路由器都能直接还原出
+                 明文密码。这里只警告、不拦：用户自己的内网 WebDAV（nas / localhost）
+                 本来就没有 https，拦死会把这个功能废掉。
+
+                 ⚠ 为什么挂 `data-i18n-block` 而不是往字典里补两条句子键：
+                 这段文案被两个 `<b>` 切成了**三个**文本节点（"⚠ 当前是 " /
+                 " 明文传输：……建议改成 " / "。"）。i18n.js 的整句翻译只认
+                 BLOCK_TAGS / BLOCK_CLASS，而 `.preview` 两边都不沾（见 i18n.js
+                 「为什么 DIV 故意不在里面」），所以会退化成逐个文本节点查表 ——
+                 英文界面里就会蹦出两截中文（tools/i18n-coverage.js 实测从 4 条
+                 涨到 6 条，直接把 check-all 的 5 条上限顶穿）。
+                 整块替换（i18n.js 的 swapBlock）不参与空白/标签匹配，改文案
+                 也不会失配，`<b>` 的加粗照样保住。英文见 _i18n_parts/06_settings_fix.json
+                 的 `@block:wdPlainWarn`。 -->
+            <div class="preview" id="wdPlainWarn" data-warn="1" data-i18n-block="wdPlainWarn" hidden>⚠ 当前是 <b>http://</b> 明文传输：账号和密码会以 Basic 认证（base64，等同明文）在网络上发送，同一网络的任何人、路由器和运营商都能直接看到。建议改成 <b>https://</b>。</div>
+
         </div>
 
         <div class="row col">

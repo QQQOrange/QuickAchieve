@@ -207,7 +207,21 @@ pwd.addEventListener('keydown', (e) => {
 // 拖动窗口：无边框窗口只能靠这条（Rust 侧 start_dragging 权限已开）
 document.addEventListener('mousedown', (e) => {
     if (e.target.closest('input,button')) return;
-    try { window.__TAURI__.window.getCurrentWindow().startDragging(); } catch (_) {}
+    /* ⚠ v3.0.6：这里以前是 `try { …startDragging(); } catch (_) {}` ——
+     * **`try/catch` 接不住 rejected Promise**。`startDragging()` 返回的是
+     * Promise，它 reject 时走的是 unhandledrejection，不会被同步 catch 抓到。
+     *
+     * 什么时候会 reject：`reply()` 要投到主线程，而用户按住鼠标拖动期间
+     * 主线程正跑在拖动的 modal loop 里 → 回执送不回来 → 超时/失败。
+     * 那种情况下每次按下都会留下一个 unhandledrejection（控制台一片红），
+     * 而 try/catch 版的代码看起来"已经防住了"，所以一直没人发现。
+     *
+     * 所以两条都要留：外层 `try/catch` 接**同步** throw（`__TAURI__` 没加载、
+     * 权限没开），内层 `.catch()` 接 **Promise 拒绝**。 */
+    try {
+        const p = window.__TAURI__.window.getCurrentWindow().startDragging();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) {}
 });
 // 页面一出来就把光标放进密码框 —— 用户点开就是为了输密码
 setTimeout(() => pwd.focus(), 60);
