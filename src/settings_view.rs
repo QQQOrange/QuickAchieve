@@ -142,7 +142,7 @@ pub(crate) fn config_view_of(cfg: &config::Config) -> Value {
             // 默认图标类型（url / app / folder / image / video / audio / text /
             // pdf / archive / code / doc / file）。用户没自定义图标时前端按它挑图，
             // 见 go_icon_kind 的注释：类型跟着目标实时算，不进配置。
-            "iconKind": crate::go_icon_kind(&x.kind, &x.target),
+            "iconKind": crate::shortcuts::go_icon_kind(&x.kind, &x.target),
         })).collect::<Vec<_>>(),
         // r80：AI 抠图总开关。**模型选择不进这里** —— 它要走 ai_matting_status
         //      命令才知道"文件在不在、运行时能不能加载"，纯配置项表达不了。

@@ -1343,11 +1343,29 @@ pub fn apply_update() -> Result<PathBuf, String> {
     Ok(old_path)
 }
 
-/// 清理上次更新留下的 `QuickAchieve.exe.old`（**启动时**调）。
+/// 清理更新 / 部署留下的旧副本（**启动时**调）。
 ///
-/// 为什么放到启动时：替换那一刻旧 exe 还被本进程占着，删不掉；
-/// 下次启动时它已经不被占用了，才能删掉。删不掉也只是留一个文件，
-/// 下次再试 —— 绝不能因为清理失败影响启动。
+/// # 认哪三种名字
+/// 1. `QuickAchieve.exe.old` / `QuickAchieve.exe.new` —— 自动更新器自己留下的
+///    一次性残留，**无条件删**（更新器只留一份，不需要回退）。
+/// 2. `QuickAchieve.exe.old-<版本>` —— 手工部署（`tools/deploy.ps1`）留下的
+///    回退副本，**保留最近 `KEEP_ROLLBACK` 份**，更旧的删掉。
+///
+/// # 为什么 `.old-<版本>` 要留几份
+/// v3.0.3 之前 `sweep_leftovers` 只认精确名 `.old` / `.new`，于是手工部署产生的
+/// `QuickAchieve.exe.old-3.0.0`、`…old-3.0.1` **永远清不掉** —— 实测
+/// `D:\software\myself\` 里就躺着两份（7.8MB × 2）。一个版本一份、无限累积，
+/// 而每份都是完整可运行的 exe。留最近 2 份足够回退（当前版 + 上一版），
+/// 再多只是白占磁盘。
+///
+/// # 为什么放到启动时
+/// 替换那一刻旧 exe 还被本进程占着，删不掉；下次启动时它已经不被占用了。
+/// 删不掉也只是留一个文件，下次再试 —— **绝不能因为清理失败影响启动**。
+///
+/// # 排序口径
+/// 按 mtime 从新到旧排，mtime 取不到时按文件名（版本号）倒序兜底 ——
+/// 部署脚本是「先写新文件再改名」，mtime 与版本顺序一致；取不到 mtime 的
+/// 情况（网络盘、权限受限）才退到文件名。
 pub fn sweep_leftovers() -> usize {
     let Ok(exe) = std::env::current_exe() else {
         return 0;
@@ -1355,21 +1373,73 @@ pub fn sweep_leftovers() -> usize {
     let Some(dir) = exe.parent() else {
         return 0;
     };
+    let Some(exe_name) = exe.file_name().and_then(|s| s.to_str()) else {
+        return 0;
+    };
+    sweep_in(dir, exe_name)
+}
+
+/// `sweep_leftovers` 的可测内核：目录与 exe 名都由调用方给。
+///
+/// 拆出来是因为 `sweep_leftovers()` 依赖 `current_exe()` —— 单测里那是
+/// `target/debug/QuickAchieve-<hash>.exe`，没法往它旁边摆回退副本来验。
+fn sweep_in(dir: &std::path::Path, exe_name: &str) -> usize {
+    /// 保留最近几份 `.old-<版本>` 回退副本。
+    const KEEP_ROLLBACK: usize = 2;
+
     let mut n = 0usize;
+    // 回退副本：(mtime, 文件名, 路径)
+    let mut rollbacks: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = Vec::new();
+
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            // 只认我们自己的两个残留名，别误删用户目录里的别的东西
-            let is_ours = name.eq_ignore_ascii_case("QuickAchieve.exe.old")
-                || name.eq_ignore_ascii_case("QuickAchieve.exe.new");
-            if is_ours && std::fs::remove_file(&p).is_ok() {
-                n += 1;
-                crate::win::log(&format!("update: 已清理残留 {}", p.display()));
+            // ① 更新器自己的一次性残留 —— 无条件删
+            let is_one_shot = name.eq_ignore_ascii_case(&format!("{exe_name}.old"))
+                || name.eq_ignore_ascii_case(&format!("{exe_name}.new"));
+            if is_one_shot {
+                if std::fs::remove_file(&p).is_ok() {
+                    n += 1;
+                    crate::win::log(&format!("update: 已清理残留 {}", p.display()));
+                }
+                continue;
+            }
+            // ② 手工部署的回退副本 `<exe>.old-<版本>` —— 先收集，下面统一排序
+            //
+            // 前缀必须**逐字节**等于 `<exe>.old-`（大小写不敏感），且后面确有内容；
+            // 这样 `QuickAchieve.exe.old-backup-of-mine` 也会被认成回退副本 ——
+            // 宁可多删一个我们自己命名规则下的文件，也不去碰用户别的文件。
+            let prefix = format!("{exe_name}.old-");
+            if name.len() > prefix.len()
+                && name[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                && p.is_file()
+            {
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                rollbacks.push((mtime, name.to_string(), p));
             }
         }
+    }
+
+    // 新的在前
+    rollbacks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_mtime, name, path) in rollbacks.iter().skip(KEEP_ROLLBACK) {
+        if std::fs::remove_file(path).is_ok() {
+            n += 1;
+            crate::win::log(&format!("update: 已清理旧回退副本 {name}"));
+        }
+    }
+    if !rollbacks.is_empty() {
+        let kept = rollbacks.len().min(KEEP_ROLLBACK);
+        crate::win::log(&format!(
+            "update: 回退副本 {} 份，保留最近 {kept} 份",
+            rollbacks.len()
+        ));
     }
     n
 }
@@ -1377,6 +1447,138 @@ pub fn sweep_leftovers() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /* ── v3.0.3：回退副本清理 ──────────────────────────────────────
+     *
+     * `sweep_leftovers()` 以前只认精确名 `.old` / `.new`，手工部署留下的
+     * `QuickAchieve.exe.old-3.0.0` 永远清不掉（实测目录里躺着两份）。
+     * 现在按 mtime 保留最近 2 份。这里钉住"该删的删、该留的留、别人的不碰"。
+     */
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("qs-sweep-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("建临时目录");
+        d
+    }
+
+    /// 写一个文件，并把 mtime 设成「`secs_ago` 秒之前」。
+    ///
+    /// 必须显式设 mtime：文件系统时间戳的粒度可能是秒级甚至更粗，
+    /// 连着写几个文件可能拿到**同一个** mtime，排序就成了随机。
+    fn touch(dir: &std::path::Path, name: &str, secs_ago: u64) {
+        use std::fs::FileTimes;
+        let p = dir.join(name);
+        std::fs::write(&p, b"x").expect("写文件");
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+        let f = std::fs::File::options().write(true).open(&p).expect("打开");
+        f.set_times(FileTimes::new().set_modified(t)).expect("设 mtime");
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .expect("读目录")
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// `.old` / `.new` 一次性残留：无条件删。
+    #[test]
+    fn 一次性残留无条件清理() {
+        let d = tmpdir("oneshot");
+        touch(&d, "QuickAchieve.exe", 0);
+        touch(&d, "QuickAchieve.exe.old", 100);
+        touch(&d, "QuickAchieve.exe.new", 100);
+        let n = sweep_in(&d, "QuickAchieve.exe");
+        assert_eq!(n, 2, "两个一次性残留都该删");
+        assert_eq!(names(&d), vec!["QuickAchieve.exe"], "主 exe 必须留着");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `.old-<版本>` 回退副本：留最近 2 份，更旧的删掉。
+    #[test]
+    fn 回退副本只保留最近两份() {
+        let d = tmpdir("rollback");
+        touch(&d, "QuickAchieve.exe", 0);
+        touch(&d, "QuickAchieve.exe.old-3.0.0", 300);
+        touch(&d, "QuickAchieve.exe.old-3.0.1", 200);
+        touch(&d, "QuickAchieve.exe.old-3.0.2", 100);
+        let n = sweep_in(&d, "QuickAchieve.exe");
+        assert_eq!(n, 1, "3 份里该删 1 份最旧的");
+        assert_eq!(
+            names(&d),
+            vec![
+                "QuickAchieve.exe",
+                "QuickAchieve.exe.old-3.0.1",
+                "QuickAchieve.exe.old-3.0.2",
+            ],
+            "必须留下主 exe + 最近两份回退副本"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 不超过 2 份时一份都不许动。
+    #[test]
+    fn 回退副本不足两份时全部保留() {
+        let d = tmpdir("keepall");
+        touch(&d, "QuickAchieve.exe", 0);
+        touch(&d, "QuickAchieve.exe.old-3.0.1", 200);
+        let n = sweep_in(&d, "QuickAchieve.exe");
+        assert_eq!(n, 0, "只有 1 份回退副本，不该删任何东西");
+        assert_eq!(
+            names(&d),
+            vec!["QuickAchieve.exe", "QuickAchieve.exe.old-3.0.1"]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 别人的文件一个都不许碰 —— 只认 `<exe>.old` / `.new` / `.old-*`。
+    #[test]
+    fn 不碰用户自己的文件() {
+        let d = tmpdir("foreign");
+        touch(&d, "QuickAchieve.exe", 0);
+        for other in [
+            "QuickAchieve.exe.bak",
+            "QuickAchieve.old",
+            "QuickAchieve.exe.old",  // 前缀不是 `<exe>.old-`，是精确名 → 会被删（见下）
+            "notes.txt",
+            "QuickAchieve.exe.oldx", // `.old` 后面不是 `-`
+            "other.old-1.0",
+        ] {
+            touch(&d, other, 100);
+        }
+        let n = sweep_in(&d, "QuickAchieve.exe");
+        // 唯一该删的是精确名 `QuickAchieve.exe.old`（更新器自己的一次性残留）
+        assert_eq!(n, 1, "只该删精确名 .old");
+        let left = names(&d);
+        for must_stay in [
+            "QuickAchieve.exe",
+            "QuickAchieve.exe.bak",
+            "QuickAchieve.old",
+            "notes.txt",
+            "QuickAchieve.exe.oldx",
+            "other.old-1.0",
+        ] {
+            assert!(left.iter().any(|x| x == must_stay), "不该删：{must_stay}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `.old-<版本>` 如果是**目录**（`*.old-*.WebView2` 就是），不能当文件删。
+    #[test]
+    fn 回退名字的目录不动() {
+        let d = tmpdir("dir");
+        touch(&d, "QuickAchieve.exe", 0);
+        std::fs::create_dir_all(d.join("QuickAchieve.exe.old-2.0.0")).expect("建目录");
+        touch(&d, "QuickAchieve.exe.old-3.0.1", 100);
+        touch(&d, "QuickAchieve.exe.old-3.0.2", 50);
+        let n = sweep_in(&d, "QuickAchieve.exe");
+        assert_eq!(n, 0, "两份文件副本 + 一个目录，都不该删");
+        assert!(d.join("QuickAchieve.exe.old-2.0.0").is_dir(), "目录必须还在");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn 版本号比较按数字而不是字符串() {

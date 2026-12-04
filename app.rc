@@ -12,8 +12,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Quick Achieve"
       VALUE "ProductName", "Quick Achieve"
-      VALUE "FileVersion", "3.0.2"
-      VALUE "ProductVersion", "3.0.2"
+      VALUE "FileVersion", "3.0.3"
+      VALUE "ProductVersion", "3.0.3"
       VALUE "OriginalFilename", "QuickAchieve.exe"
       VALUE "LegalCopyright", ""
     END

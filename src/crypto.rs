@@ -214,13 +214,60 @@ fn derive_key(password: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result
 /// （缓存条目 = (密码, 盐, 密钥)。抽成别名只是为了别让 clippy 把这一长串
 ///   类型当成"过于复杂"—— `type_complexity` 纯外观，不影响任何行为。）
 type KeyCacheEntry = Option<(String, [u8; SALT_LEN], [u8; 32])>;
+
+/// 生产：进程级单条缓存（用户只有一个备份密码，缓存更多只会白占内存）。
+#[cfg(not(test))]
 static KEY_CACHE: std::sync::OnceLock<std::sync::Mutex<KeyCacheEntry>> =
     std::sync::OnceLock::new();
 
+/* 测试：**每线程一份**（v3.0.3）。
+ *
+ * （这里必须用 `/* */` 而不是 `///`：`thread_local!` 展开出来的不是 item，
+ *  rustc 会把文档注释判成"无用"直接报错。）
+ *
+ * # 为什么测试不能用上面那个全局的
+ *
+ * `crypto::tests` 用 `CACHE_LOCK` 串行化"会碰缓存的用例"，`config::tests` /
+ * `main.rs` 的测试用 `CFG_TEST_LOCK`（`big_lock()`）—— **两把不同的锁守同一个
+ * 全局 `KEY_CACHE`**。于是 `crypto::tests::salt_is_reused_but_nonce_is_fresh`
+ * （断言"同一个密码连加密两次，盐应当相同"）会和任何一个用带密码的配置跑
+ * `save_to` 的用例并发，缓存被换掉 → 随机失败。`--test-threads=1` 一直把这个
+ * 盖着，但它盖的是**症状**：谁把 CI 那条 flag 去掉，谁就会看到"单跑必过、
+ * 全量偶发"的鬼。
+ *
+ * 改成线程局部之后，缓存天然不跨线程，两把锁各守各的也没问题 ——
+ * `--test-threads=1` 从"必需"降级成"多余的双保险"。
+ *
+ * ⚠ 代价：测试不再覆盖 `OnceLock<Mutex<…>>` 那层壳。真正的逻辑全在
+ *   `cached_key_with()` 里（两条路共用），壳只有"取锁 + 取出条目"两行。 */
+#[cfg(test)]
+thread_local! {
+    static KEY_CACHE_TL: std::cell::RefCell<KeyCacheEntry> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// 取（或派生并缓存）当前密码对应的盐与密钥。
 fn cached_key(password: &str) -> Result<([u8; SALT_LEN], [u8; 32]), String> {
-    let cell = KEY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    let mut g = cell.lock().map_err(|_| "密钥缓存状态异常".to_string())?;
+    #[cfg(not(test))]
+    {
+        let cell = KEY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let mut g = cell.lock().map_err(|_| "密钥缓存状态异常".to_string())?;
+        cached_key_with(password, &mut g)
+    }
+    #[cfg(test)]
+    {
+        KEY_CACHE_TL.with(|c| cached_key_with(password, &mut c.borrow_mut()))
+    }
+}
+
+/// `cached_key` 的内核：给定一个可写的缓存槽，取出或派生密钥。
+///
+/// 抽出来是为了让"生产用全局锁、测试用线程局部"两条路共用同一份逻辑 ——
+/// 否则两处各写一遍，测试绿了也证明不了生产那一份。
+fn cached_key_with(
+    password: &str,
+    g: &mut KeyCacheEntry,
+) -> Result<([u8; SALT_LEN], [u8; 32]), String> {
     if let Some((pw, salt, key)) = g.as_ref() {
         if pw == password {
             return Ok((*salt, *key));
@@ -387,8 +434,9 @@ mod tests {
     /// 于是 `salt_is_reused_but_nonce_is_fresh` 里"两次加密的盐应相同"会随机失败
     /// —— 单跑必过、全量偶发，看着像功能坏了，其实是用例在互相踩。
     ///
-    /// 这条锁只约束测试，产品代码一行不动（缓存容量 1 是刻意的：用户只有一个
-    /// 备份密码，缓存更多只会白占内存）。
+    /// **v3.0.3 起这条锁其实已经不必要了**：测试构建里缓存改成了线程局部
+    /// （见 `KEY_CACHE_TL`），跨线程根本碰不到一起。留着它是因为无害，
+    /// 而且 `dpapi_envelope_round_trip` 那类用例还会碰别的进程级状态。
     static CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// 拿锁；前一条用例 panic 把锁毒化了也照常继续（否则会连锁报错）。

@@ -474,6 +474,11 @@ pub const SHORTCUT_PREFIX: &str = "@go:";
 ///
 /// kind 为空（老配置、没存过这个字段）时按 url 里有没有 `%s` 现推 ——
 /// 和 shared.js 的 `qsEngineKind` 对网页引擎的推断同一个口径。
+///
+/// v3.0.3：生产路径全走 [`app_kind_full`]（要把启动参数算进推断），
+/// 这个包装**只剩单测在用** —— 标 `#[cfg(test)]` 让它不再在正式构建里
+/// 报 `never used`（CI 的 clippy 门槛是 `-D warnings`）。
+#[cfg(test)]
 pub fn app_kind(url: &str, kind: &str) -> &'static str {
     app_kind_full(url, kind, "")
 }
@@ -1472,6 +1477,10 @@ pub fn validate_app_url(url: &str) -> Result<(), String> {
 /// （容忍没带类型的老调用方）。类型与地址必须自洽，契约和网页引擎三类型
 /// 完全一致：搜索类的 `%s` 代表选中的文字，打开类原样打开、带了 `%s`
 /// 反而打不开。
+///
+/// v3.0.3：生产路径全走 [`clean_app_full`]（要收 args / admin），
+/// 这个包装**只剩单测在用** —— 标 `#[cfg(test)]`，理由同 [`app_kind`]。
+#[cfg(test)]
 pub fn clean_app(
     cfg: &Config,
     name: &str,
@@ -5614,9 +5623,223 @@ fn preserve_broken(path: &std::path::Path, text: &str) {
     }
 }
 
-/// 存配置。
+/* ══════════════════════════════════════════════════════════════════════
+ * v3.0.3：配置写盘异步化 + 去抖（H1）
+ *
+ * 以前每次 `save()` 都在**调用它的那个线程**上把整条链跑完：
+ *   序列化（几十 KB JSON）→ AES-256-GCM 加密两遍 → 写主文件 → 写滚动备份
+ *   → 读备份目录、排序、删旧份。
+ * 而 60 多处调用里有 52 处是**攥着 `cfg.lock()` 在主线程上**跑的（设置页拖
+ * 滑块、连点开关、横条换引擎……）。磁盘慢一点、杀软扫一次、网盘占用一下，
+ * 主线程就冻住几十到几百毫秒 —— 用户看到的是"点下去界面卡一下"。
+ *
+ * 现在拆成两半：
+ *   · 调用线程只做一件事：把配置**克隆**一份塞进下面的槽里（微秒级）；
+ *   · 一个专职写盘线程把槽里**最新**的那份落盘。
+ *
+ * 三个关键性质，缺一个就会出事：
+ *   1. **去抖合并**：200ms 内来的多份快照只有最后一份会被写。拖滑块时
+ *      一秒能产生几十次 `save()`，以前就是几十次加密 + 几十次写盘 + 几十份
+ *      滚动备份；现在合成一次。
+ *   2. **同步写盘是权威**：`save()`（同步版）先 `drain_writer()` —— 丢掉排队
+ *      中的旧快照，并等写盘线程把手头那份写完 —— 再自己写。否则"用户刚从
+ *      备份恢复 → 同步写盘成功 → 写盘线程回头把 200ms 前的旧快照覆盖上去"
+ *      会把恢复结果悄悄回滚。
+ *   3. **退出 / 读盘前必须 flush**：任何"马上要读 config.json"的路径（退出
+ *      前、拍恢复前快照、判断"配置有没有变过"）都要先 `flush_saves()`，
+ *      否则读到的是 200ms 前的旧文件。
+ *
+ * ⚠ 探针模式（`PROBE`）与"主文件解不开"（`is_locked()`）**不走这条路**，
+ *   照旧同步：诊断工具要的是磁盘状态确定，锁写时压根不该写。
+ * ══════════════════════════════════════════════════════════════════════ */
+
+/// 去抖窗口。取值理由：低于 100ms 时拖滑块仍会写出好几份，高于 500ms 时
+/// "改完立刻关窗口"的风险窗口太大。200ms 是个能同时满足两头的折中。
+const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// 调用方对写盘线程的紧急程度。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Want {
+    /// 正常：等一个去抖窗口，把后续改动一起带上。
+    #[default]
+    Debounce,
+    /// 立刻写（退出前 / 要读磁盘前）：跳过等待。
+    Flush,
+    /// 丢掉排队中的快照，只等写盘线程把手头那份写完（同步写盘前调）。
+    Drain,
+}
+
+/// 写盘线程的状态槽。三个字段就够：
+///   · `pending` —— 最新一份待写的快照（后来的顶掉前面的，天然去抖）；
+///   · `busy`    —— 写盘线程正在落盘（`flush` / `drain` 要等它变成 false）；
+///   · `want`    —— 见 `Want`。
+struct Slot {
+    pending: Option<Config>,
+    busy: bool,
+    want: Want,
+}
+
+static SLOT: std::sync::Mutex<Slot> = std::sync::Mutex::new(Slot {
+    pending: None,
+    busy: false,
+    want: Want::Debounce,
+});
+static SLOT_CV: std::sync::Condvar = std::sync::Condvar::new();
+/// 写盘线程起过没有（`OnceLock` 语义，但用原子量写起来更直白）。
+static WRITER_ON: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// 当前线程是不是写盘线程自己。它调 `save_to` 而不是 `save()`，所以理论上
+    /// 永远不会走到 `drain_writer()`；这个标记只是防止将来有人在写盘路径里
+    /// 误调 `save()` 时**自己等自己**（那会永久死锁，而不是报错）。
+    static IS_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn lock_slot() -> std::sync::MutexGuard<'static, Slot> {
+    SLOT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 写盘线程的目标路径。生产恒为 `config_path()`；测试可以临时改指到临时目录，
+/// 这样"去抖 + 合并 + flush"整条链能真跑一遍而不碰用户的真实配置。
+#[cfg(test)]
+static WRITER_TARGET: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn writer_target() -> PathBuf {
+    #[cfg(test)]
+    {
+        if let Some(p) = WRITER_TARGET
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return p;
+        }
+    }
+    config_path()
+}
+
+/// 写盘线程主循环。起来之后**永不退出**（进程级单例，退出由 OS 回收）。
+fn writer_loop() {
+    IS_WRITER.with(|f| f.set(true));
+    loop {
+        let cfg = {
+            let mut st = lock_slot();
+            // ① 等到有活干。
+            while st.pending.is_none() {
+                st = SLOT_CV.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            // ② 去抖：没人喊"立刻写"就再等一个窗口，期间来的新快照会顶掉旧的。
+            if st.want == Want::Debounce {
+                let deadline = std::time::Instant::now() + DEBOUNCE;
+                loop {
+                    let now = std::time::Instant::now();
+                    if now >= deadline || st.want != Want::Debounce {
+                        break;
+                    }
+                    let left = deadline - now;
+                    st = SLOT_CV
+                        .wait_timeout(st, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
+            // ③ 取走最新的一份。`drain_writer()` 可能已经把它清了 —— 那就空手
+            //    回去接着等（**不能**在这里置 busy，否则会永远没人来清）。
+            match st.pending.take() {
+                Some(c) => {
+                    st.busy = true;
+                    c
+                }
+                None => continue,
+            }
+        };
+        // ④ 真正落盘。持锁外做，不挡 `save_deferred` 继续往槽里塞新快照。
+        let ok = save_to(&writer_target(), &cfg);
+        if ok {
+            clear_save_error();
+        }
+        // ⑤ 收工：叫醒所有在等"写完了"的调用方。
+        let mut st = lock_slot();
+        st.busy = false;
+        if st.pending.is_none() {
+            st.want = Want::Debounce;
+        }
+        SLOT_CV.notify_all();
+    }
+}
+
+/// 存配置（**异步去抖版**）—— 设置改动走这条。
 ///
-/// 改成「先写临时文件 → 换名覆盖」，而不是直接往目标文件写。
+/// 调用线程只克隆一份配置放进槽里就返回，序列化 / 加密 / 写盘 / 备份轮转
+/// 全部交给写盘线程。返回值是 `()`：落盘成功与否要等 200ms 之后才知道，
+/// 这里给不出承诺；真失败时 `note_save_error` 照样会弹托盘气泡 + 写日志。
+///
+/// ⚠ 调用方**必须攥着 `cfg.lock()`** 调它（现有 52 处都是）：只有那样，
+/// "克隆顺序"才等于"配置被改的顺序"，槽里留着的才一定是最新状态。
+///
+/// ⚠ 探针模式与锁写状态照旧走同步 `save()`。
+pub fn save_deferred(cfg: &Config) {
+    if crate::PROBE.load(Ordering::SeqCst) || is_locked() {
+        save(cfg);
+        return;
+    }
+    if !WRITER_ON.load(Ordering::SeqCst)
+        && WRITER_ON
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
+        let spawned = std::thread::Builder::new()
+            .name("qs-config-writer".into())
+            .spawn(writer_loop);
+        if spawned.is_err() {
+            // 起不来就退回同步（`WRITER_ON` 已经置 true，不会再试第二次，
+            // 免得每次保存都白起一次线程）。
+            WRITER_ON.store(false, Ordering::SeqCst);
+            save(cfg);
+            return;
+        }
+    }
+    let mut st = lock_slot();
+    st.pending = Some(cfg.clone());
+    SLOT_CV.notify_all();
+}
+
+/// 把排队中的快照**立刻**写掉，并等它写完。退出前、以及任何"马上要读
+/// config.json"的路径（拍恢复前快照、判断配置有没有变过）都必须先调它。
+pub fn flush_saves() {
+    if IS_WRITER.with(|f| f.get()) {
+        return;
+    }
+    let mut st = lock_slot();
+    st.want = Want::Flush;
+    SLOT_CV.notify_all();
+    while st.pending.is_some() || st.busy {
+        st = SLOT_CV.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+    st.want = Want::Debounce;
+}
+
+/// 丢掉排队中的快照，并等写盘线程把手头那份写完。
+///
+/// 同步 `save()` 之前必须调：否则写盘线程可能在同步写盘**之后**把 200ms 前
+/// 的旧快照覆盖上去 —— 用户刚恢复完备份就被悄悄回滚。
+fn drain_writer() {
+    if IS_WRITER.with(|f| f.get()) {
+        return;
+    }
+    let mut st = lock_slot();
+    st.pending = None;
+    st.want = Want::Drain;
+    SLOT_CV.notify_all();
+    while st.busy || st.pending.is_some() {
+        st = SLOT_CV.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+    st.want = Want::Debounce;
+}
+
+/// 存配置（**同步版**）—— 需要立刻知道成败、或需要磁盘上马上就是新内容时用。
+///
+/// 改了「先写临时文件 → 换名覆盖」，而不是直接往目标文件写。
 ///
 /// 直接写的坏处是：写到一半进程被杀 / 断电，磁盘上就留下半截 JSON，
 /// 下次启动 `load()` 解析失败 → 用户配置全丢。写临时文件再 rename 的话，
@@ -5625,6 +5848,9 @@ fn preserve_broken(path: &std::path::Path, text: &str) {
 /// 另外每次成功保存都顺手留一份滚动备份（`config(时间).QuickAchieve`），
 /// 供上面 `load()` 的兜底路径使用。
 pub fn save(cfg: &Config) -> bool {
+    /* 同步写盘是"最新真相"：先把写盘线程手头/排队的旧快照清干净，
+     * 否则它会在我们写完之后回头覆盖。 */
+    drain_writer();
     let ok = save_to(&config_path(), cfg);
     if ok {
         // 这次写成功了就把"上次失败"的标记清掉 —— 界面上的红条不能一直挂着。
@@ -8544,5 +8770,154 @@ mod prune_tests {
             "旧版 QuickSearch 的坏配置存档同样参与淘汰"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+ * v3.0.3：异步去抖写盘（H1）的测试
+ *
+ * 这条链有三个必须钉住的性质，错一个就是"用户改了设置重启后回滚"：
+ *   ① 槽里只留**最新**一份（去抖合并，不是一份份排队）；
+ *   ② `flush_saves()` 之后磁盘上一定是最新那份；
+ *   ③ 同步 `save()` 之前会把排队中的旧快照**丢掉**，不会被回头覆盖。
+ * ══════════════════════════════════════════════════════════════════════ */
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    struct Tmp(std::path::PathBuf);
+
+    impl Tmp {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "qs-writer-{}-{}",
+                tag,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Tmp(p)
+        }
+        fn file(&self) -> std::path::PathBuf {
+            self.0.join("config.json")
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn marked(theme: &str) -> Config {
+        let mut c = Config::default();
+        c.theme = theme.to_string();
+        c.delay_ms = 4321;
+        c
+    }
+
+    /// 槽是纯数据结构，直接测：后来的快照必须顶掉前面的，而不是排队。
+    #[test]
+    fn slot_keeps_only_the_newest_snapshot() {
+        let mut slot = Slot {
+            pending: None,
+            busy: false,
+            want: Want::Debounce,
+        };
+        assert!(slot.pending.is_none());
+        slot.pending = Some(marked("a"));
+        slot.pending = Some(marked("b"));
+        slot.pending = Some(marked("c"));
+        let got = slot.pending.take().expect("槽里应当有快照");
+        assert_eq!(got.theme, "c", "只许留最新的一份");
+        assert!(slot.pending.is_none(), "取走之后槽必须空");
+    }
+
+    /// 没有任何待写内容时 `flush_saves` / `drain_writer` 必须**立刻**返回
+    /// （它们被放在退出路径和每次读盘前，卡住就是整个界面卡住）。
+    #[test]
+    fn flush_and_drain_return_immediately_when_idle() {
+        let _serial = super::tests::big_lock();
+        // 先把槽清干净，避免受同进程里别的测试影响
+        drain_writer();
+        let t0 = std::time::Instant::now();
+        flush_saves();
+        drain_writer();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "空闲时不该等去抖窗口：{:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// 端到端：连着塞三份快照 → flush → 磁盘上必须是**最后**那份。
+    ///
+    /// 顺带验证"合并"：三份快照只该产生一次写盘（滚动备份只有一份新文件），
+    /// 而不是三份。这里放宽到 1~3 份 —— 机器卡到 200ms 以上时去抖窗口可能
+    /// 真的被跨过去，那是性能问题不是正确性问题，不该让测试偶发红。
+    #[test]
+    fn deferred_writes_land_the_newest_snapshot() {
+        let _serial = super::tests::big_lock();
+        assert!(!is_locked(), "锁写状态下 save_deferred 会退回同步写真路径，测试不能跑");
+        crate::PROBE.store(false, Ordering::SeqCst);
+        let t = Tmp::new("newest");
+        *WRITER_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.file());
+        drain_writer();
+
+        save_deferred(&marked("a"));
+        save_deferred(&marked("b"));
+        save_deferred(&marked("c"));
+        flush_saves();
+
+        let back = load_from(&t.file());
+        assert_eq!(back.theme, "c", "磁盘上必须是最后一份快照");
+        assert_eq!(back.delay_ms, 4321, "其余字段也要原样落盘");
+
+        let backups = std::fs::read_dir(&t.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .ends_with(".QuickAchieve")
+            })
+            .count();
+        assert!(
+            (1..=3).contains(&backups),
+            "三份快照应当被合并成极少数几次写盘，实际备份份数：{backups}"
+        );
+
+        *WRITER_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drain_writer();
+    }
+
+    /// 同步写盘是权威：排队中的旧快照必须被丢掉，不能在同步写盘**之后**
+    /// 回头覆盖 —— 那会把"刚从备份恢复"的结果悄悄回滚。
+    #[test]
+    fn sync_save_discards_the_queued_stale_snapshot() {
+        let _serial = super::tests::big_lock();
+        assert!(!is_locked(), "锁写状态下 save_deferred 会退回同步写真路径，测试不能跑");
+        crate::PROBE.store(false, Ordering::SeqCst);
+        let t = Tmp::new("drain");
+        *WRITER_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.file());
+        drain_writer();
+
+        // 排队一份"旧"的
+        save_deferred(&marked("stale"));
+        // 同步写盘前先 drain（`save()` 内部就是这么做的），再自己写一份"新"的
+        drain_writer();
+        assert!(save_to(&t.file(), &marked("fresh")));
+        // 再等一个去抖窗口，确认写盘线程不会把 stale 补写上来
+        flush_saves();
+        std::thread::sleep(DEBOUNCE + std::time::Duration::from_millis(120));
+        flush_saves();
+
+        let back = load_from(&t.file());
+        assert_eq!(back.theme, "fresh", "同步写盘的结果不能被旧快照覆盖");
+
+        *WRITER_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drain_writer();
     }
 }

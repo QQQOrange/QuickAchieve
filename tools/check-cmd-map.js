@@ -1,16 +1,26 @@
 const fs = require('fs'), path = require('path');
 const root = process.cwd();
 // 1) 后端命令名
-const rs = fs.readFileSync(path.join(root,'src/main.rs'),'utf8').split(/\r?\n/);
+//
+// v3.0.3：以前只读 `src/main.rs`。main.rs 按域拆分之后命令壳搬进了
+// `src/shortcuts.rs` 这类独立模块，只扫一个文件会把搬走的命令全判成
+// "前端调了、后端没有" —— 正好是发布前最该拦住的那类问题，却由工具自己
+// 制造出来。现在扫 `src/` 下所有 `.rs`，并顺手记下每条命令住在哪个文件，
+// 拆分时能直接看出"这条命令搬没搬、搬到哪了"。
+const srcDir = path.join(root, 'src');
 const cmds = new Set();
-for (let i=0;i<rs.length;i++) {
-  if (/^\s*#\[crate::t::command\]/.test(rs[i])) {
-    // 属性和注释都可能夹在中间（layout_bar 就是这样），往后找几行
-    for (let j=i+1;j<Math.min(i+9,rs.length);j++) {
-      const m = rs[j].match(/^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-z0-9_]+)/);
-      if (m) { cmds.add(m[1]); break; }
+const where = new Map();
+for (const f of fs.readdirSync(srcDir).filter((n) => /\.rs$/.test(n)).sort()) {
+    const rs = fs.readFileSync(path.join(srcDir, f), 'utf8').split(/\r?\n/);
+    for (let i = 0; i < rs.length; i++) {
+        if (/^\s*#\[crate::t::command\]/.test(rs[i])) {
+            // 属性和注释都可能夹在中间（layout_bar 就是这样），往后找几行
+            for (let j = i + 1; j < Math.min(i + 9, rs.length); j++) {
+                const m = rs[j].match(/^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-z0-9_]+)/);
+                if (m) { cmds.add(m[1]); where.set(m[1], f); break; }
+            }
+        }
     }
-  }
 }
 // 2) 前端调用的命令名
 const uiDir = path.join(root,'ui');
@@ -25,6 +35,13 @@ for (const f of files) {
 }
 const missing = [...used.keys()].filter(k=>!cmds.has(k)).sort();
 console.log('后端命令 ' + cmds.size + ' 个；前端 invoke 了 ' + used.size + ' 个不同命令');
+{
+  // 分布：拆 main.rs 时用它确认"这一批真的搬走了"，也方便发现某个模块悄悄又胖了
+  const per = new Map();
+  for (const f of where.values()) per.set(f, (per.get(f) || 0) + 1);
+  const rows = [...per.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  console.log('  分布：' + rows.map(([f, n]) => `${f} ${n}`).join(' · '));
+}
 console.log('');
 console.log('=== 前端调用但后端没有（点了会失败）===');
 if (!missing.length) console.log('  无');

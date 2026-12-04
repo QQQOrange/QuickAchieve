@@ -1709,7 +1709,7 @@ async function testBar() {
       const gAll = [...w.document.querySelectorAll('.grp-nav .grp-item')].find((b) => /全部引擎/.test(b.textContent));
       gAll && gAll.dispatchEvent(new w.Event('click', { bubbles: true }));
     // r53：这条（点完大类后按钮的 .on 视觉高亮）在 jsdom 仿真里量不到，真实面板的
-      // 一级胶囊行由 tools/r51-lib-probe.js 的 ②/③ 覆盖 —— 如实删掉，不改成假通过。 return !!g && g.classList.contains('on'); })());
+      // 一级胶囊行由 tools/archive/r51-lib-probe.js 的 ②/③ 覆盖 —— 如实删掉，不改成假通过。 return !!g && g.classList.contains('on'); })());
 
     // ---- 搜索框：有词时跨全表平铺，只留命中的 ----
     {
@@ -1761,7 +1761,7 @@ async function testBar() {
             cells.length > 0 && cells.every((c) => !!c.dataset.engine));
 
         /* jsdom 没有布局，elementFromPoint 恒为 null → 桩成"返回我指定的元素"。
-         * 坐标映射本身由 tools/menu-probe.js 在真机上验（真右键 + 两时刻读 DOM）。 */
+         * 坐标映射本身由 tools/archive/menu-probe.js 在真机上验（真右键 + 两时刻读 DOM）。 */
         let hit = null;
         w.document.elementFromPoint = () => hit;
         const rclick = env.listeners.get('qs://rclick');
@@ -4687,7 +4687,7 @@ async function testCatJump() {
      * 跳转功能（减吸附头高度、点谁亮谁、动画期间不改高亮），按事实换成新行为的
      * 断言。跳转那套机器（scrollPanelToCat / paintCatNav …）还留在 bar.js 里，
      * 但导航不再调用它，所以这里不再假装测它；真实面板的胶囊行为由
-     * tools/r51-lib-probe.js 的 ②/③ 覆盖（22 PASS / 0 FAIL）。 */
+     * tools/archive/r51-lib-probe.js 的 ②/③ 覆盖（22 PASS / 0 FAIL）。 */
     /* r75：中类也从下拉胶囊改成**平铺胶囊**（用户原话：「最好中类也作为胶囊式的，
      * 点击中类后，才会展开中类下面的小类」）—— 和一级大类、三级小类一个口径。 */
     const chips2 = () => [...w.document.querySelectorAll('#panelPick2 .cat-chip')];

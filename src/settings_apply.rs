@@ -479,7 +479,7 @@ pub(crate) fn apply_view(v: &Value, cfg: &mut crate::config::Config) {
             }
             if list
                 .iter()
-                .any(|x| x.kind == sc.kind && crate::go_same_target(&x.target, &sc.target))
+                .any(|x| x.kind == sc.kind && crate::shortcuts::go_same_target(&x.target, &sc.target))
             {
                 continue; // 同类型同目标 = 重复条目
             }

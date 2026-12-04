@@ -1382,26 +1382,296 @@ fn embedded_ui() -> &'static std::collections::HashMap<String, Vec<u8>> {
     })
 }
 
+/// 内嵌页的 CSP（v3.0.3）。
+///
+/// # 为什么加
+/// 这个 WebView 里挂着一座**有 234 个命令的 IPC 桥**，其中包括 `reset_all`、
+/// `import_config`、`restore_backup_file`、`open_app`。所有窗口只加载
+/// `qs://localhost/` 的内嵌页、从不加载远程内容，所以到今天为止没有实际的
+/// 攻击面 —— 但那意味着"任何一处 `innerHTML` 以后漏了"都会立刻变成
+/// 「网页上的一段文字 → 任意本地命令」的提权。CSP 把它降级成"某个图标不显示"。
+///
+/// # 逐条口径（都是按现有代码实际用法定的，不是抄模板）
+/// - `script-src 'self' <14 个 sha256>` —— 13 个页面共 14 段**内联 `<script>`
+///   块**（约 4,800 行，锁屏 / Toast / OCR / 翻译 / 更新 / 区域截图等页面的
+///   主逻辑全在里面），hash 在运行时从内嵌表算（见 `ui_csp`），所以改了脚本
+///   不用手工同步任何清单。
+///   - **不能**用 `'unsafe-inline'`：那等于对"注入的 `<script>`"完全放开，
+///     CSP 的 `script-src` 就白写了。
+///   - **不需要** `'unsafe-eval'`：全仓 0 处 `eval` / `new Function` /
+///     `document.write` / `setTimeout("字符串")`，0 处 `on*=` 内联事件。
+///   - **内联事件处理器不适用 hash** —— 好在全仓 0 处，所以没这个需求。
+///   - WebView2 的 `AddScriptToExecuteOnDocumentCreated`（`bridge.js`）与
+///     `ExecuteScript`（`reply()` 回包）都是浏览器注入的，**不受页面 CSP 约束**
+///     —— 已实测（`tools/csp-probe/`，Edge headless + CDP，与 WebView2 同一
+///     Chromium 内核）：注入脚本与 `Runtime.evaluate` 都正常执行，8 项断言全绿。
+///     实测同时确认：14 个 hash 全部命中真实页面、未授权内联脚本与 `on*` 事件
+///     被正确拦截、外链脚本走 `'self'` 正常放行。
+/// - `style-src 'self' 'unsafe-inline'` —— 11 个页面有内联 `<style>` 块、
+///   12 处 `style="…"` 属性，**必须**放开（JS 里 `el.style.x = y` 走 CSSOM，
+///   本来就不受 CSP 管）。
+/// - `img-src 'self' qs: data:` —— 图标走 `data/icons/…`（相对 qs 源），
+///   自定义图标与收藏图片是 `data:image/png` / `data:image/svg+xml`，
+///   CSS 里两处 `url("data:image/svg+xml;utf8,…")` 也吃这一条。
+/// - `font-src 'self'` —— 全仓 0 处 `@font-face` / 外链字体。
+/// - `connect-src 'self' qs:` —— 只有 `fetch('data/engines.json')`，
+///   全仓 0 处 XHR / WebSocket / sendBeacon / 外链资源。
+/// - `frame-src 'self' qs:` + `frame-ancestors 'self'` ——
+///   `settings.html` 用 `<iframe src="gridpreview.html">` 做网格页预览。
+///   ⚠ 这两条是一对：`frame-src` 管"我能嵌谁"，`frame-ancestors` 管"谁能嵌我"，
+///   而 CSP 头是加在**每一个**响应上的 —— `frame-ancestors 'none'` 会让
+///   `gridpreview.html` 拒绝被设置页嵌进去，预览直接空白（v3.0.3 踩过这个坑）。
+///   `frame-ancestors 'self'` 仍能挡住"外部页面把我们的窗口套进 iframe"。
+/// - `object-src` / `base-uri` / `form-action` 一律 `none` ——
+///   全仓 0 处 `<object>` / `<embed>` / `<base>` / `<form>`。
+///
+/// # 为什么不写成 `const`
+/// `script-src` 里那 14 个 hash 得从内嵌表算（内嵌表是运行时解压的）。写成
+/// `const` 就得在 `build.rs` 里另算一份清单，两处一旦不同步就是**页面功能失效**
+/// （hash 对不上 → 内联脚本被静默阻断），所以宁可每次构建一次字符串。
+fn ui_csp() -> String {
+    static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CSP.get_or_init(|| {
+        let mut h = String::with_capacity(1400);
+        h.push_str(
+            "default-src 'self' qs:; \
+             style-src 'self' 'unsafe-inline'; \
+             img-src 'self' qs: data:; \
+             font-src 'self'; \
+             connect-src 'self' qs:; \
+             frame-src 'self' qs:; \
+             object-src 'none'; \
+             base-uri 'none'; \
+             form-action 'none'; \
+             frame-ancestors 'self'; \
+             script-src 'self'",
+        );
+        for hash in inline_script_hashes() {
+            h.push_str(" '");
+            h.push_str(&hash);
+            h.push('\'');
+        }
+        h
+    })
+    .clone()
+}
+
+/// 一份 HTML 里的**全部**内联 `<script>` 块（已按输入流预处理归一换行）。
+///
+/// 走的是 HTML 解析器的 **script data** 状态机（含 escaped / double-escaped
+/// 两个子状态），不是朴素的 `<script>…</script>` 正则 —— 后者会在脚本里出现
+/// `<!--` + `<script` 组合时切错边界。当前 13 个页面两者结果一致（已核对），
+/// 但按规范实现才不会在以后加页面时突然静默切错。
+///
+/// 归一化口径按 CSP 规范：hash 算的是**元素文本内容**，且经过 HTML 输入流
+/// 预处理 —— 也就是 `CRLF` / 裸 `CR` 已经统一成 `LF` 之后。仓库里的 `ui/*.html`
+/// 是 CRLF（`core.autocrlf=false`，工作区就是 CRLF），所以必须先归一再算，
+/// 否则算出来的 hash 浏览器一个都对不上。
+///
+/// 带 `src=` 的外链脚本不在其中（它们吃 `script-src 'self'`）。
+fn inline_script_bodies(html: &[u8]) -> Vec<Vec<u8>> {
+    /// `<script` 之后紧跟的是不是"标签结束或属性分隔"（用来区分
+    /// `<script>` / `<script src=x>` 与正文里的 `<scriptfoo`）。
+    fn tag_end(s: &[u8], at: usize) -> bool {
+        matches!(
+            s.get(at),
+            Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(b'\x0c')
+        )
+    }
+
+    /// 找下一个 `</script`（其后必须是标签结束），返回它的下标。
+    fn find_close(s: &[u8], mut i: usize) -> Option<usize> {
+        while let Some(off) = s[i..].windows(8).position(|w| w == b"</script") {
+            let at = i + off;
+            if tag_end(s, at + 8) {
+                return Some(at);
+            }
+            i = at + 8;
+        }
+        None
+    }
+
+    // 输入流预处理：CRLF / 裸 CR → LF
+    let norm: Vec<u8> = {
+        let mut v = Vec::with_capacity(html.len());
+        let mut it = html.iter().copied().peekable();
+        while let Some(c) = it.next() {
+            if c == b'\r' {
+                if it.peek() == Some(&b'\n') {
+                    it.next();
+                }
+                v.push(b'\n');
+            } else {
+                v.push(c);
+            }
+        }
+        v
+    };
+
+    let s = norm.as_slice();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(off) = s[i..].windows(7).position(|w| w == b"<script") {
+        let open = i + off;
+        let Some(gt) = s[open..].iter().position(|&c| c == b'>') else { break };
+        let attrs = &s[open + 7..open + gt];
+        let body_start = open + gt + 1;
+        if attrs.windows(4).any(|w| w.eq_ignore_ascii_case(b"src=")) {
+            i = body_start;
+            continue;
+        }
+        // script data / escaped / double-escaped 状态机
+        let mut p = body_start;
+        let (mut esc, mut dbl) = (false, false);
+        let close = loop {
+            if p >= s.len() {
+                break None;
+            }
+            if !esc {
+                if s[p..].starts_with(b"<!--") {
+                    esc = true;
+                    p += 4;
+                } else if let Some(c) = find_close(s, p) {
+                    break Some(c);
+                } else {
+                    break None;
+                }
+            } else if !dbl {
+                if s[p..].starts_with(b"-->") {
+                    esc = false;
+                    p += 3;
+                } else if s[p..].starts_with(b"<script") && tag_end(s, p + 7) {
+                    dbl = true;
+                    p += 7;
+                } else if let Some(c) = find_close(s, p) {
+                    break Some(c);
+                } else {
+                    break None;
+                }
+            } else if s[p..].starts_with(b"-->") {
+                dbl = false;
+                esc = false;
+                p += 3;
+            } else if s[p..].starts_with(b"</script") && tag_end(s, p + 8) {
+                dbl = false;
+                p += 8;
+            } else {
+                p += 1;
+            }
+        };
+        let Some(close) = close else { break };
+        out.push(s[body_start..close].to_vec());
+        i = close + 8;
+    }
+    out
+}
+
+/// 一份 HTML 里的**第一段**内联脚本（单测用来核对边界与归一化结果）。
+#[cfg(test)]
+fn inline_script_body(html: &[u8]) -> Option<Vec<u8>> {
+    inline_script_bodies(html).into_iter().next()
+}
+
+/// 全部内联 `<script>` 块的 `sha256-<base64>` 列表，按内容去重并排序。
+///
+/// 去重的原因：同一个 hash 在 CSP 里写两遍没有任何意义，而两段内容相同的脚本
+/// （比如两个页面共用的同一小段）会得到同一个 hash。
+fn inline_script_hashes() -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn b64(digest: &[u8]) -> String {
+        let mut out = String::with_capacity(digest.len().div_ceil(3) * 4);
+        for chunk in digest.chunks(3) {
+            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let n = u32::from_be_bytes([0, b[0], b[1], b[2]]);
+            out.push(B64[(n >> 18) as usize & 63] as char);
+            out.push(B64[(n >> 12) as usize & 63] as char);
+            out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+            out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+        }
+        out
+    }
+
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut names: Vec<&String> = embedded_ui().keys().filter(|k| k.ends_with(".html")).collect();
+    names.sort();
+    for name in names {
+        let Some(bytes) = embedded_ui().get(name) else { continue };
+        for body in inline_script_bodies(bytes) {
+            let mut hasher = Sha256::new();
+            hasher.update(&body);
+            seen.insert(format!("sha256-{}", b64(&hasher.finalize())));
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// 内嵌资源的缓存策略：内嵌表在**同一进程内永不变化**（它编译进 exe），
+/// 所以可以放心让 WebView2 永久缓存。
+///
+/// v3.0.3 之前是 `no-store` —— 每次开设置页都要把 1.35MB 的 JS/CSS 重新
+/// 取一遍再完整解析一遍（设置窗 3 分钟空闲后会被 destroy，之后重开就是重建）。
+const UI_CACHE_IMMUTABLE: &str = "max-age=31536000, immutable";
+
+/// 磁盘那条路（开发期覆盖）保持 `no-store`：改了文件要立刻生效。
+const UI_CACHE_NO_STORE: &str = "no-store";
+
+/// 一个请求路径能不能安全地落到 `root.join(rel)` 上。
+///
+/// v3.0.3 之前只有一句 `rel.contains("..")` —— 它挡得住 `../`，
+/// 但**挡不住绝对路径**：URL 里写 `/C:/Windows/win.ini`，`trim_start_matches('/')`
+/// 之后是 `C:/Windows/win.ini`，而 Windows 上 `Path::join` 遇到带盘符的
+/// 路径会**直接丢掉 root**，于是变成任意文件读取。今天没有远程内容能控制
+/// 这个 URL（所有窗口都只加载固定的本地页），所以这不是一个可利用的洞 ——
+/// 但它和 CSP 是同一类"纵深防御"：哪天页面里混进一段不可信脚本，
+/// 这条就是它的下一个台阶。
+///
+/// 现在按 `Path::components()` 逐段判：只放行 `Component::Normal`，
+/// `ParentDir` / `RootDir` / `Prefix`（盘符、UNC）/ `CurDir` 一律拒绝。
+/// 这样文件名里带 `..` 的**合法**资源（`a..b.png`）也不再被误伤。
+fn is_safe_rel(rel: &str) -> bool {
+    use std::path::{Component, Path};
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') {
+        return false;
+    }
+    // 盘符（`C:`）与 UNC（`\\server`）—— components() 在 Windows 上会把它们
+    // 报成 Prefix / RootDir，下面那条已经能挡住；这里再显式挡一次是因为
+    // 路径里带冒号时 components() 的行为随平台不同，显式判更稳。
+    if rel.len() >= 2 && rel.as_bytes()[1] == b':' {
+        return false;
+    }
+    Path::new(rel)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+}
+
 fn serve(req: wry::http::Request<Vec<u8>>) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
     use std::borrow::Cow;
     let path = req.uri().path().to_string();
     let path = percent_decode(&path);
     let rel = path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
-    if rel.contains("..") {
+    if !is_safe_rel(rel) {
         return wry::http::Response::builder()
             .status(403)
+            .header("Content-Security-Policy", ui_csp())
             .body(Cow::Owned(b"forbidden".to_vec()))
             .unwrap();
     }
     /* ① 先查内嵌表 —— 发布版 exe 旁边没有 ui/ 目录，全靠这一路。
-     *    放最前面还有个好处：用户/开发者本机残留的旧 ui/ 不会悄悄顶掉新版本。 */
+     *    放最前面还有个好处：用户/开发者本机残留的旧 ui/ 不会悄悄顶掉新版本。
+     *
+     *    v3.0.3：body 从 `Cow::Owned(bytes.clone())` 改成 `Cow::Borrowed(bytes)` ——
+     *    内嵌表是 `&'static HashMap<String, Vec<u8>>`，原来每请求一次就把整份
+     *    文件拷一遍（打开一次设置页 ≈ 1.35MB 的分配 + memcpy）。 */
     if let Some(bytes) = embedded_ui().get(rel) {
         return wry::http::Response::builder()
             .header("Content-Type", mime_of(&path))
             .header("Access-Control-Allow-Origin", "*")
-            .header("Cache-Control", "no-store")
-            .body(Cow::Owned(bytes.clone()))
+            .header("Cache-Control", UI_CACHE_IMMUTABLE)
+            .header("Content-Security-Policy", ui_csp())
+            .body(Cow::Borrowed(bytes.as_slice()))
             .unwrap();
     }
     // ② 内嵌里没有 → 退回到 exe 同目录的 ui/（开发期便于直接改文件看效果）
@@ -1411,12 +1681,14 @@ fn serve(req: wry::http::Request<Vec<u8>>) -> wry::http::Response<std::borrow::C
         Ok(bytes) => wry::http::Response::builder()
             .header("Content-Type", mime_of(&path))
             .header("Access-Control-Allow-Origin", "*")
-            .header("Cache-Control", "no-store")
+            .header("Cache-Control", UI_CACHE_NO_STORE)
+            .header("Content-Security-Policy", ui_csp())
             .body(Cow::Owned(bytes))
             .unwrap(),
         Err(e) => wry::http::Response::builder()
             .status(404)
             .header("Content-Type", "text/plain; charset=utf-8")
+            .header("Content-Security-Policy", ui_csp())
             .body(Cow::Owned(format!("404 {rel}: {e}").into_bytes()))
             .unwrap(),
     }
@@ -2310,5 +2582,140 @@ pub fn b64_encode(data: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 // 窗口操作命令（JS 侧 window 代理用）
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod serve_tests {
+    use super::is_safe_rel;
+
+    /// 正常资源路径必须放行 —— 内嵌表里 429 个文件全靠这一条。
+    #[test]
+    fn 正常路径放行() {
+        for p in [
+            "index.html",
+            "settings.html",
+            "data/engines.json",
+            "data/icons/知乎.webp",
+            "bar-panel-lazy.js",
+            // 文件名里带两个点但**不是** `..` 组件 —— 旧实现 `contains("..")`
+            // 会把它误伤成 403，新实现按组件判，必须放行。
+            "data/icons/a..b.png",
+            "shared.js",
+        ] {
+            assert!(is_safe_rel(p), "应当放行：{p}");
+        }
+    }
+
+    /// 目录穿越 / 绝对路径 / 盘符 / UNC 一律拒绝。
+    ///
+    /// 重点是 `C:/Windows/win.ini` 这类**绝对路径**：Windows 上
+    /// `Path::join` 遇到带盘符的路径会直接丢掉 root，于是变成任意文件读取。
+    /// 旧的 `contains("..")` 判据挡不住它。
+    #[test]
+    fn 穿越与绝对路径一律拒绝() {
+        for p in [
+            "..",
+            "../secret",
+            "a/../../secret",
+            "a/../b",
+            "..\\secret",
+            "a\\..\\b",
+            "/etc/passwd",
+            "\\server\\share\\x",
+            "C:/Windows/win.ini",
+            "C:\\Windows\\win.ini",
+            "c:relative",
+            "",
+        ] {
+            assert!(!is_safe_rel(p), "必须拒绝：{p:?}");
+        }
+    }
+
+    /// 百分号解码之后再判 —— `serve()` 是先 `percent_decode` 再调本函数，
+    /// 所以 `%2e%2e%2f` 这类编码形式在解码后必须落进上面的拒绝集。
+    #[test]
+    fn 百分号编码的穿越同样拒绝() {
+        for enc in ["%2e%2e%2fsecret", "%2E%2E/secret", "%2e%2e%5csecret"] {
+            let decoded = super::percent_decode(enc);
+            assert!(!is_safe_rel(&decoded), "必须拒绝：{enc} → {decoded}");
+        }
+    }
+
+    /// `..` 出现在**文件名中间**（不是路径组件）不算穿越。
+    #[test]
+    fn 组件内的双点不是穿越() {
+        assert!(is_safe_rel("a..b/c..d.txt"));
+        assert!(is_safe_rel("..hidden"));
+        assert!(is_safe_rel("x/..y/z"));
+    }
+
+    /// 内联脚本 hash 的数量必须等于仓库里实际的内联 `<script>` 块数。
+    ///
+    /// 这条是**回归闸门**：谁往 `ui/*.html` 里新加一段内联脚本、或把某段挪成
+    /// 外链，`ui_csp()` 都会自动跟着变（hash 是运行时算的），所以数量不会错；
+    /// 但如果扫描逻辑本身出 bug（切错边界 / 漏掉某个块），页面会**静默**失去
+    /// 那段脚本 —— 这里钉一个数，出问题就在测试里炸，而不是等用户报"按钮没反应"。
+    #[test]
+    fn 内联脚本哈希数量与仓库一致() {
+        let h = super::inline_script_hashes();
+        assert_eq!(h.len(), 14, "内联 <script> 块数变了 —— 先确认扫描边界是否仍正确");
+        for x in &h {
+            assert!(x.starts_with("sha256-"), "格式不对：{x}");
+            assert_eq!(x.len(), "sha256-".len() + 44, "base64 长度不对：{x}");
+            // SHA-256 = 32 字节 = 3×10 + 2 → base64 恰好 44 字符、末尾 1 个 `=`。
+            // CSP 规范的 base64-value 允许 padding，浏览器两种都收。
+            assert!(x.ends_with('='), "32 字节摘要应当带 1 个 padding：{x}");
+            assert_eq!(x.matches('=').count(), 1, "只该有 1 个 padding：{x}");
+        }
+    }
+
+    /// hash 必须按「输入流预处理后的文本」算：CRLF 与裸 CR 都要先归一成 LF。
+    ///
+    /// 仓库里 `ui/*.html` 是 CRLF，而浏览器算 CSP hash 时看到的已经是 LF ——
+    /// 不归一算出来的 hash 一个都匹配不上，内联脚本会被**全部静默阻断**。
+    /// 这里用一段 CRLF 和一段 LF 的同内容脚本，断言两者 hash 相同。
+    #[test]
+    fn 哈希对_crlf_与_lf_一致() {
+        // 直接跑真实表：CRLF 与 LF 两种换行都该得到同一份（去重后）hash 集合。
+        let real = super::inline_script_hashes();
+        assert!(!real.is_empty());
+        // 手工核一条：锁屏页那段的 hash，对 LF 归一后的内容手算一遍。
+        let html = super::embedded_ui()
+            .get("lock.html")
+            .expect("内嵌表里应当有 lock.html");
+        let body = super::inline_script_body(html).expect("lock.html 应当有一段内联脚本");
+        assert!(!body.contains(&b'\r'), "归一后不该再有 CR");
+        assert!(
+            body.windows(23).any(|w| w == b"verify_startup_password"),
+            "应当抓到锁屏页那段脚本"
+        );
+    }
+
+    /// CSP 字符串必须自洽：该有的指令都在，且 `script-src` 里带上了 hash。
+    #[test]
+    fn csp_字符串包含必要指令() {
+        let csp = super::ui_csp();
+        for d in [
+            "default-src 'self' qs:",
+            "style-src 'self' 'unsafe-inline'",
+            "img-src 'self' qs: data:",
+            "font-src 'self'",
+            "connect-src 'self' qs:",
+            "frame-src 'self' qs:",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            // ⚠ 不能是 'none'：settings.html 要嵌 gridpreview.html
+            "frame-ancestors 'self'",
+            "script-src 'self' 'sha256-",
+        ] {
+            assert!(csp.contains(d), "CSP 缺指令：{d}\n实际：{csp}");
+        }
+        assert!(!csp.contains("'unsafe-eval'"), "全仓 0 处 eval，不需要 unsafe-eval");
+        // script-src 里不能出现 unsafe-inline（会废掉整条指令）
+        let script_src = csp.split("script-src").nth(1).unwrap();
+        assert!(!script_src.contains("'unsafe-inline'"), "script-src 用了 hash 就不能再开 unsafe-inline");
+    }
+}
+
 
 

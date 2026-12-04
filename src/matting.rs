@@ -256,7 +256,7 @@ pub fn build_trimap(
     let mut tri = vec![Tri::Unknown; n];
     for i in 0..n {
         let d = dist_bg[i];
-        /* r79 修两个视觉缺陷（`tools/r79-matting-visual.js` 抓到的）：
+        /* r79 修两个视觉缺陷（`tools/archive/r79-matting-visual.js` 抓到的）：
          *
          * 缺陷 A：**环形主体中心的镂空留了白块**。
          *   旧判据里"离边界很远（dist_edge ≥ 0.92）→ 前景"这一条太粗暴 ——
@@ -450,7 +450,7 @@ fn erode(mask: &[bool], w: u32, h: u32, r: i32) -> Vec<bool> {
 ///
 /// 我照 pymatting 的 `cf_laplacian` + `estimate_alpha_cf` 实现过完整的 CF matting
 /// （matting Laplacian + 共轭梯度，含 Jacobi 预处理与 CSR 组装）。实测在
-/// **真实图标**上不合格（`tools/r79-real-icons.js` + 内置诊断）：
+/// **真实图标**上不合格（`tools/archive/r79-real-icons.js` + 内置诊断）：
 ///
 /// | 真实图标 | 未知像素占比 | 求解耗时 |
 /// |---|---|---|
@@ -608,7 +608,7 @@ pub fn solve_alpha(
 
     /* ---- 4. 边缘去色：把混合像素的 RGB 换成**纯前景色** ----
      *
-     * ⚠ r79 修白边（放大对比 `tools/r79-zoom.js` 抓到的 Excalidraw 那格）：
+     * ⚠ r79 修白边（放大对比 `tools/archive/r79-zoom.js` 抓到的 Excalidraw 那格）：
      * 早先这里用反解 `F = (I - (1-α)B)/α`。公式没错，但它在 **α 很小时
      * 数值上不可靠**：α = 0.05 时 `I ≈ 0.95B + 0.05F`，与 B 只差一点点，
      * 反解要拿这个微小差值除以 0.05 —— 舍入误差被放大 20 倍，解出来接近背景色，

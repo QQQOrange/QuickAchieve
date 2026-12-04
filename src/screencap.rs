@@ -266,7 +266,7 @@ mod tests {
     /// 出屏的矩形直接拒绝（BitBlt 会失败，不如早点说清楚）。
     #[test]
     fn capture_rejects_out_of_screen() {
-        let (vx, vy, vw, vh) = virtual_screen();
+        let (vx, vy, vw, _vh) = virtual_screen();
         assert!(
             capture_rect(vx + vw + 10, vy, 8, 8).is_none(),
             "完全在屏幕右侧之外，必须拒绝"

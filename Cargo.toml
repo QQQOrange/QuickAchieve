@@ -3,7 +3,7 @@ members = ["qa-macros"]
 
 [package]
 name = "quick-achieve"
-version = "3.0.2"
+version = "3.0.3"
 edition = "2021"
 description = "Quick Achieve 原生宿主（wry + tao 取代 Tauri 运行时）"
 
@@ -46,7 +46,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 ort = { version = "=2.0.0-rc.10", features = ["ndarray", "load-dynamic"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ndarray = "0.16"
-indexmap = { version = "1.9", default-features = false, features = ["std"] }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "rand_core"] }
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 rand = "0.8"
@@ -92,10 +91,16 @@ features = [
 [dependencies.webview2-com]
 version = "0.39"
 
-[dependencies.windows-future]
-version = "=0.3.2"
-default-features = false
-features = ["std"]
+# v3.0.3：删掉两条"声明了但源码零引用"的依赖。
+#
+# · `indexmap = "1.9"` —— `src/`、`qa-macros/`、`build.rs` 里 grep
+#   `indexmap|IndexMap|IndexSet` 零命中；`cargo tree -i indexmap@1.9.3` 确认它
+#   **只**来自这一条直接依赖（另有 2.14.2 是传递依赖，与它重复）。
+# · `windows-future = "=0.3.2"` —— 源码同样零引用。`windows` 0.62.2 自己就以
+#   `default-features = false` 依赖它；这里显式开 `std` 也不改变行为，因为
+#   `windows-core/std` 早就通过特性统一开着了。留着只有一个副作用：将来
+#   `windows` 升到 0.62.x 且要求更新的 windows-future 时，`=0.3.2` 这颗钉子
+#   会直接让依赖解析失败。
 
 [profile.release]
 opt-level = "z"

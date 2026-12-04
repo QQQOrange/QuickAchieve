@@ -150,7 +150,7 @@ pub struct AiMatte {
 ///
 /// # 默认值怎么来的
 ///
-/// 是 `tools/r80-ai-visual.js` 在 10 个真实图标上试出来的一组稳妥值；
+/// 是 `tools/archive/r80-ai-visual.js` 在 10 个真实图标上试出来的一组稳妥值；
 /// 用户调坏了可以点「恢复默认」。
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(default)]

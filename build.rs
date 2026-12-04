@@ -8,6 +8,14 @@
 //! 为什么压缩：前端原始 4.36 MB（图标 2.54 MB + 文本 1.82 MB），直接 include_bytes
 //! 会让 exe 从 5.07 MB 涨到 9.57 MB。整包 deflate 之后约 1.8 MB，exe 约 6.9 MB。
 //! 运行时首次请求时解压一次到内存（几十毫秒），之后就是个 HashMap 查表。
+//!
+//! 为什么还要 minify（v3.0.3）：deflate 压得掉重复，但压不掉「注释里那些
+//! 只出现一次的长句」。实测只删注释 + 去行尾空白 + 去空行（**保留所有换行**，
+//! 所以零 ASI 风险），deflate 之后还能再省 15.3%（约 241 KB）。
+//! minify 由 `tools/minify-ui.js` 做，写到 `OUT_DIR/ui-min`，**不动工作区的 ui/**。
+//! node 找不到或 minify 失败时原样内嵌 —— 构建不因为它中断。
+//! minify 后的前端跑过完整自检（`node tools/minify-ui.js --check`：874 金丝雀 +
+//! 56 页面冒烟 + 命令表 + 英文覆盖 + 设置项，全绿）。
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -80,6 +88,33 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// 构建期 minify：`node tools/minify-ui.js --src ui --out <dir>`。
+///
+/// 失败就返回 false，调用方原样内嵌 —— 构建不能因为一个可选的体积优化中断。
+/// node 不在 PATH 上、脚本写坏了、磁盘满了，都走同一条降级路径。
+fn try_minify(src: &Path, out: &Path) -> bool {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let res = std::process::Command::new("node")
+        .arg("tools/minify-ui.js")
+        .arg("--src")
+        .arg(src)
+        .arg("--out")
+        .arg(out)
+        .current_dir(manifest)
+        .status();
+    match res {
+        Ok(s) if s.success() => true,
+        Ok(s) => {
+            println!("cargo:warning=前端 minify 退出码 {}，改为原样内嵌", s);
+            false
+        }
+        Err(e) => {
+            println!("cargo:warning=前端 minify 跑不起来（{}），改为原样内嵌", e);
+            false
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     /* 「版本更新时间」：每次构建都算一遍当下时间并注入（见 `build_stamp`）。
@@ -109,8 +144,20 @@ fn main() {
     // 格式：magic("QSUI1") | u32 条目数 | 重复{ u16 名字长 | 名字 | u32 数据长 | 数据 }
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
     println!("cargo:rerun-if-changed=ui");
+    println!("cargo:rerun-if-changed=tools/minify-ui.js");
+
+    // minify 到 OUT_DIR（不动工作区的 ui/）；node 不可用就原样内嵌。
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let min_dir = out_dir.join("ui-min");
+    let _ = std::fs::remove_dir_all(&min_dir);
+    let src_base = if try_minify(&base, &min_dir) {
+        min_dir.as_path()
+    } else {
+        base.as_path()
+    };
+
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    walk(&base, &base, &mut files);
+    walk(src_base, src_base, &mut files);
     files.sort();
 
     let mut raw: Vec<u8> = Vec::new();

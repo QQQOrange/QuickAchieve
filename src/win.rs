@@ -1893,7 +1893,7 @@ pub fn uia_warm_up() {
         .spawn(|| {
             let t0 = Instant::now();
             unsafe {
-                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 if let Ok(auto) =
                     CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
                 {
@@ -2244,7 +2244,7 @@ fn uia_query_with_timeout(drag_end: POINT, drag_start: POINT) -> UiaOutcome {
 fn uia_selection_text_inner(pt_end: POINT, pt_start: POINT) -> UiaOutcome {
     unsafe {
         // 后台线程第一次用 COM，先把自己塞进多线程公寓
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
             Ok(a) => a,
             Err(_) => return UiaOutcome::Failed,
@@ -2455,7 +2455,7 @@ fn uia_probe_wake(auto: &IUIAutomation, fg: HWND, pt: Option<POINT>) {
 
 pub fn uia_probe(pt: Option<POINT>) {
     unsafe {
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
         {
             Ok(a) => a,

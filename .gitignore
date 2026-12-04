@@ -90,3 +90,17 @@ vendor/ort/lib/*.lib
 /_put*.json
 /_f.json
 /_remote.md
+
+# ---- v3.0.3：归档区 / CSP 探针区的输出同样不入库 ----
+# 探针脚本整体挪进 tools/archive/ 之后，上面那些「只挡 tools/ 顶层」的规则
+# （tools/*.txt、tools/_*.png …）就漏掉了它们的输出。归档区沿用同一口径：
+# **只入库脚本本身**，输出（txt / png / json / jsonl）是「重跑就有」的产物。
+tools/archive/*.txt
+tools/archive/_*.png
+tools/archive/_*.json
+tools/archive/_*.jsonl
+tools/archive/i18n-coverage.json
+
+# tools/csp-probe/ 是 CSP 运行时验证（Edge headless + 真实 CSP 头 + 真实 ui/）。
+# 脚本入库；verify-*.txt 是那次的实测结果，重跑就能再生成，不入库。
+tools/csp-probe/*.txt

@@ -136,10 +136,27 @@ pub fn command(_attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn generate_handler(input: TokenStream) -> TokenStream {
     let paths = parse_macro_input!(input with Punctuated::<Path, Token![,]>::parse_terminated);
-    let regs: Vec<_> = paths
+    /* v3.0.3：原来只取路径的**最后一段**，生成一个裸标识符 `__qs_reg_<名字>`。
+     *
+     * 那样写的副作用是：命令只能待在 `generate_handler!` 所在的模块里（或者靠
+     * `use xxx::*` 把注册函数一起搬进来）。main.rs 按域拆分之后，命令壳搬进了
+     * `src/shortcuts.rs` 之类的独立模块，再靠 glob 引入注册函数既看不出依赖、
+     * 又容易和 main.rs 自己的同名项撞车。
+     *
+     * 现在保留**整条路径**、只把最后一段换成 `__qs_reg_` 前缀：
+     *   `shortcut_add`                  → `__qs_reg_shortcut_add`（行为不变）
+     *   `shortcuts::shortcut_add`       → `shortcuts::__qs_reg_shortcut_add`
+     *   `crate::shortcuts::shortcut_add`→ `crate::shortcuts::__qs_reg_shortcut_add`
+     * 两种写法都能编，命令表那一份长列表不用整体重排。 */
+    let regs: Vec<Path> = paths
         .iter()
-        .filter_map(|p| p.segments.last())
-        .map(|seg| format_ident!("__qs_reg_{}", seg.ident))
+        .filter_map(|p| {
+            let mut p = p.clone();
+            let last = p.segments.last_mut()?;
+            last.ident = format_ident!("__qs_reg_{}", last.ident);
+            last.arguments = syn::PathArguments::None;
+            Some(p)
+        })
         .collect();
     quote! { vec![#(#regs()),*] }.into()
 }
