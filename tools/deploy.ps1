@@ -94,7 +94,13 @@ if (Test-Path $Dst) {
 Step '3/5 回退当前版本'
 
 if (Test-Path $Dst) {
-    $rollback = Join-Path $Target "QuickAchieve.exe.old-$ver"
+    # 回退副本的名字要跟**被换下来的那个 exe** 的版本，不是仓库里的新版本 ——
+    # 否则 3.0.2 的回退副本会被标成 `.old-3.0.3`：名字骗人，而且下次同版本再部署时
+    # 下面那句 Remove-Item 会把真正的 3.0.2 回退副本删掉（它以为是"同版本重复部署"）。
+    # 不用正则：版本资源里偶尔带尾巴（"3.0.2 (build ...)"），按空格切一刀就够。
+    $oldVer = (Get-Item $Dst).VersionInfo.FileVersion
+    if ($oldVer) { $oldVer = $oldVer.Trim().Split(' ')[0] } else { $oldVer = 'unknown' }
+    $rollback = Join-Path $Target "QuickAchieve.exe.old-$oldVer"
     if ($WhatIf) {
         Write-Host "[WhatIf] 会把 $Dst 改名为 $rollback"
     } else {
