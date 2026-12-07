@@ -61,7 +61,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     // 把键盘焦点交还目标窗口（focus_for_copy）
     SetFocus,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, IsUserAnAdmin, ShellLink, ShellExecuteW};
+use windows::Win32::UI::Shell::{
+    IShellLinkW, ITaskbarList, IsUserAnAdmin, ShellLink, ShellExecuteW, TaskbarList,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_PARENT, GA_ROOT, GetAncestor, GetClassNameW, GetClientRect, GetCursorInfo,
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW,
@@ -75,7 +77,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
+    WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
     IsWindow, WM_CLOSE, WM_SYSCOMMAND, SC_CLOSE,
     // UIA 探针唤醒用：带超时的消息发送，防对方进程卡死把我们也拖住
     SendMessageTimeoutW, SMTO_ABORTIFHUNG,
@@ -3225,6 +3227,35 @@ mod tests {
         ))
     }
 
+    /// v3.0.6：横条窗在任务栏上"诈尸"的根因就在这两个位上。
+    ///
+    /// 守的是三件事：
+    ///   ① 结果里**没有** `WS_EX_APPWINDOW`（有它 explorer 就一定会建按钮）；
+    ///   ② 结果里有 `WS_EX_TOOLWINDOW`（声明确实是工具窗）；
+    ///   ③ **只动这两位** —— 顺手把 `TOPMOST` / `NOACTIVATE` / `LAYERED`
+    ///      洗掉的话，横条就不置顶了 / 会抢焦点了，那比原 bug 更难查。
+    #[test]
+    fn 工具窗样式只清任务栏位() {
+        // 真机上量到的那两个值：旧版横条窗 / 新版横条窗
+        let legacy = 0x8040198u32; // TOOLWINDOW | APPWINDOW | NOACTIVATE | TOPMOST | ...
+        let got = tool_window_ex_style(legacy);
+        assert_eq!(got & WS_EX_APPWINDOW.0, 0, "APPWINDOW 必须清掉");
+        assert_ne!(got & WS_EX_TOOLWINDOW.0, 0, "必须补上 TOOLWINDOW");
+        // 其余位一个都不能少
+        assert_eq!(
+            got,
+            legacy & !WS_EX_APPWINDOW.0,
+            "除 APPWINDOW 之外的所有位都不该被改动"
+        );
+
+        // 幂等：再算一次不能变（`show()` 之后每次都会重算）
+        assert_eq!(tool_window_ex_style(got), got);
+
+        // 完全干净的窗口：补 TOOLWINDOW、不加 APPWINDOW
+        let clean = tool_window_ex_style(0);
+        assert_eq!(clean, WS_EX_TOOLWINDOW.0);
+    }
+
     #[test]
     fn uia_browser_exe_matching() {
         // 大小写不敏感（process_exe 拿到的可能是任意大小写）
@@ -3300,22 +3331,84 @@ pub fn set_ex_style(hwnd: HWND, style: u32) {
     }
 }
 
-/// 让窗口彻底不抢焦点、不进 Alt+Tab
+/// 让窗口彻底不抢焦点、不进 Alt+Tab、**不进任务栏**
 pub fn make_overlay(hwnd: HWND) {
+    force_tool_window(hwnd);
     let cur = window_ex_style(hwnd);
-    set_ex_style(
-        hwnd,
-        cur | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0,
-    );
+    set_ex_style(hwnd, cur | WS_EX_NOACTIVATE.0);
+}
+
+/// 把窗口钉成"工具窗"：清掉 `WS_EX_APPWINDOW`、补上 `WS_EX_TOOLWINDOW`。
+///
+/// # 为什么 `.skip_taskbar(true)` 不够（v3.0.6）
+///
+/// tao 建**任何没有 owner 的顶层窗口**时都会无条件打上 `WS_EX_APPWINDOW`
+/// （`tao-0.37.2/src/platform_impl/windows/window.rs`：`Parent::None =>
+/// WindowFlags::ON_TASKBAR = true`，那个分支**根本不看** skip_taskbar），
+/// 而 `.skip_taskbar(true)` 只是在建完之后调一次 `ITaskbarList::DeleteTab`
+/// —— 删的是"此刻已经存在的按钮"，窗口样式本身一个字都没改。
+///
+/// 于是窗口永远停在"我应该在任务栏"的状态上：
+///   · 正常双击启动：explorer 早就在了，按钮建出来当场被删掉，看不出问题；
+///   · **开机自启**：我们的窗口比 explorer 的任务栏还早，那次 DeleteTab
+///     删的是空气；等任务栏起来、枚举一遍可见顶层窗口，按钮就补上了，
+///     而且之后再也删不掉（用户报的"重启后任务栏多出一个点不动的窗口"）。
+///
+/// 所以样式必须自己改一遍：改完之后 explorer 再怎么重启、枚举，都不会
+/// 再给它建按钮。
+///
+/// 返回**样式是否真的变了**：调用方据此决定要不要顺手 `taskbar_delete_tab`
+/// （已经建出来的按钮不归样式管，得单独删）。
+pub fn force_tool_window(hwnd: HWND) -> bool {
+    let cur = window_ex_style(hwnd);
+    let next = tool_window_ex_style(cur);
+    if next == cur {
+        return false;
+    }
+    set_ex_style(hwnd, next);
+    true
+}
+
+/// `force_tool_window` 的纯函数部分：给定扩展样式，算出"工具窗"该有的那份。
+///
+/// 抽出来是为了能测 —— `SetWindowLongPtrW` 在无桌面会话里跑不了，
+/// 而"清 APPWINDOW / 补 TOOLWINDOW / 其余位一个别动"这条恰恰是
+/// 出过事的地方（多清一个 `WS_EX_TOPMOST` 就是横条不再置顶）。
+pub fn tool_window_ex_style(cur: u32) -> u32 {
+    (cur | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0
+}
+
+/// 把窗口从任务栏上摘掉（如果此刻已经有一个按钮）。
+///
+/// `force_tool_window` 只改样式、挡的是"以后别再建"；已经建出来的按钮
+/// 归 explorer 的 `ITaskbarList` 管，只能这样删。
+///
+/// ⚠ 必须扔进临时线程、并且在**那个线程里**才 `CoInitializeEx(MTA)`：
+/// 主线程的公寓是 tao 的 `OleInitialize` 定的 STA，在主线程上改成 MTA 会让
+/// 后面建 WebView2 窗口直接失败（`RPC_E_CHANGED_MODE`）—— 这个坑
+/// `lnk_target` 上面那段注释里已经踩过一次，这里照同一条规矩办。
+/// 起不来 / explorer 还没就绪都只是"擦不干净"，静默返回，不影响主链。
+pub fn taskbar_delete_tab(hwnd: HWND) {
+    let addr = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(list) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+        let _ = list.HrInit();
+        let _ = list.DeleteTab(HWND(addr as *mut core::ffi::c_void));
+    });
 }
 
 /// 右下角提示用的窗口：不抢焦点、不进 Alt+Tab、**鼠标穿透**
 /// （点下去落到下面的程序上 —— 提示只是"扫一眼"，不该挡任何操作）。
 pub fn make_click_through(hwnd: HWND) {
+    force_tool_window(hwnd);
     let cur = window_ex_style(hwnd);
     set_ex_style(
         hwnd,
-        cur | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0,
+        cur | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0,
     );
 }
 

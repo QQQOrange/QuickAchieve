@@ -14581,6 +14581,38 @@ fn main() {
             }
 
             if let Some(w) = app.get_webview_window("bar") {
+                /* v3.0.6：**横条窗不许关**。
+                 *
+                 * 它是这个软件的"根窗口"：横条、网格页、右键菜单全挂在它上面，
+                 * 而且它一直保持 `WS_VISIBLE`（"收起"= 挪到屏幕外，见
+                 * `bar_geo.rs` 的说明）。所以只要它被关掉，`Destroyed` 一过、
+                 * 窗口连同 WebView 一起被拆，划词横条这辈子都不会再出现 ——
+                 * 用户看到的就是"托盘还在，但什么都不弹了"。
+                 *
+                 * 正常路径本来关不到它（无边框 + `WS_EX_NOACTIVATE`，Alt+F4 打不到），
+                 * 但任务栏上那个幽灵按钮（见 `win::force_tool_window` 的注释）
+                 * 右键「关闭窗口」可以 —— 这正是用户报的"把那个窗口点掉就废了"。
+                 *
+                 * ⚠ 为什么挂在**窗口自己**身上、而不是 `.on_window_event()` 那个
+                 *   全局回调：本项目的 `t.rs` 里 `BUILDER_WIN_EVENT` **只 set、
+                 *   没有任何 read 点**（全仓 grep 只有两处，都是 t.rs 里的定义与
+                 *   赋值）。也就是说 `Builder::on_window_event` 目前是**死代码**，
+                 *   挂在那里根本不会执行。（顺带说明：`lock` / `settings` 两页
+                 *   在那段死代码里写的"关不掉"，其实也一直没生效 —— 这属于另一个
+                 *   待修问题，本次不动，免得把窗管主链路一起改坏。）
+                 *
+                 * 真退出仍走托盘「退出」→ `quit_with_sync` → `app().exit()`，
+                 * 不经过这条路径，所以拦下来不会挡住正常退出。 */
+                w.on_window_event(|e| {
+                    if let crate::t::WindowEvent::CloseRequested { api, .. } = e {
+                        api.prevent_close();
+                        /* 措辞刻意留了余地：`t.rs` 的 `close()`（程序主动关）也会派发
+                         * 同一个 `CloseRequested`，而那条路**不理会** `prevent_close`
+                         * （见 `dispatch_close_events` 的注释）。所以这行只说明"回调
+                         * 跑了、prevent 置位了"，是不是真拦下要看调用来源。 */
+                        win::log("bar: 收到 CloseRequested —— prevent_close 已置位（用户点 X 会被拦下；程序主动关不受影响）");
+                    }
+                });
                 if let Ok(h) = w.hwnd() {
                     let addr = h.0 as isize;
                     BAR_HWND.store(addr, Ordering::Relaxed);

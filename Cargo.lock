@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "quick-achieve"
-version = "3.0.5"
+version = "3.0.6"
 dependencies = [
  "aes-gcm",
  "argon2",

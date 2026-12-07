@@ -409,11 +409,40 @@ struct WinSlot {
     handlers: Vec<Arc<dyn Fn(&WindowEvent) + Send + Sync>>,
     visible: bool,
     title: String,
+    /// 建窗时是不是要求"不进任务栏"。见 `build()` 里那段说明 ——
+    /// tao 会在**每次**样式重写时把 `WS_EX_APPWINDOW` 又加回来，
+    /// 所以这个事实得留着，`show()` 之后要再钉一次。
+    skip_taskbar: bool,
 }
 
 thread_local! {
     static WINS: RefCell<HashMap<String, WinSlot>> = RefCell::new(HashMap::new());
     static ID2LABEL: RefCell<HashMap<WindowId, String>> = RefCell::new(HashMap::new());
+}
+
+/// 把"不进任务栏"这件事钉回窗口样式上（v3.0.6）。
+///
+/// 调用点有两处，原因各不相同：
+///   · `build()` 建完窗口**立刻**一次 —— tao 建顶层窗口时无条件打
+///     `WS_EX_APPWINDOW`，`.skip_taskbar(true)` 只删按钮、不改样式，
+///     开机自启时那次删除还是删在任务栏建起来之前（等于没删）；
+///   · `show()` 之后再一次 —— tao 的 `set_visible` 会**整体重写**
+///     `GWL_EXSTYLE`（`window_state.rs::apply_diff`），而 `to_window_styles()`
+///     里 ON_TASKBAR 是建窗时定死的，于是每显示一次 `WS_EX_APPWINDOW` 就
+///     回来一次、`WS_EX_TOOLWINDOW` 被抹掉：窗口当场多一个任务栏按钮、
+///     还能被 Alt+Tab 抓到。
+///
+/// 样式真变了才去删按钮（`taskbar_delete_tab` 要起线程 + COM，不该白跑）。
+fn pin_tool_window(w: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(h) = w.window_handle() else { return };
+    let RawWindowHandle::Win32(x) = h.as_raw() else {
+        return;
+    };
+    let hwnd = windows::Win32::Foundation::HWND(x.hwnd.get() as *mut std::ffi::c_void);
+    if crate::win::force_tool_window(hwnd) {
+        crate::win::taskbar_delete_tab(hwnd);
+    }
 }
 
 /// 全局（跨线程）可读的待处理 IPC 队列与主线程目标。
@@ -583,6 +612,11 @@ impl WebviewWindow {
             slot.visible = true;
             if let Some(w) = slot.window.as_ref() {
                 w.set_visible(true);
+                // v3.0.6：tao 的 set_visible 会把 GWL_EXSTYLE 整体重写一遍，
+                // 顺带把 WS_EX_APPWINDOW 加回来 —— 见 `pin_tool_window`
+                if slot.skip_taskbar {
+                    pin_tool_window(w);
+                }
             }
         });
         Ok(())
@@ -1215,6 +1249,27 @@ impl WebviewWindowBuilder {
         }
         let window = wb.build(target).map_err(Error::from)?;
 
+        /* v3.0.6：**`.skip_taskbar(true)` 不够，样式得自己再钉一遍**。
+         *
+         * tao 建没有 owner 的顶层窗口时无条件打 `WS_EX_APPWINDOW`
+         * （`Parent::None => ON_TASKBAR = true`，见 `tao-0.37.2` 的
+         * `platform_impl/windows/window.rs`），`.skip_taskbar(true)` 只是在
+         * 建完之后调一次 `ITaskbarList::DeleteTab` 把**此刻已有的**按钮删掉，
+         * 样式一个字都没改。所以窗口永远停在"我该在任务栏"的状态：
+         *
+         *   · 正常双击启动 → explorer 已经在了，按钮建出来当场被删，看不出问题；
+         *   · **开机自启** → 我们的窗口比 explorer 的任务栏还早，那次 DeleteTab
+         *     删的是空气；等任务栏起来、枚举一遍可见窗口，按钮就补上了 ——
+         *     这就是"重启之后任务栏多出一个点不动、一关就没功能"的那个窗口。
+         *
+         * 这里在**建完窗口的第一时间**（还没建 WebView2，也就还没形成用户可见
+         * 的画面）把 `WS_EX_APPWINDOW` 清掉、`WS_EX_TOOLWINDOW` 补上，并顺手
+         * 删一次按钮（覆盖"explorer 刚好在这几百微秒里枚举过一次"的竞态）。
+         * 详见 `win::force_tool_window` 的注释。 */
+        if self.skip_taskbar {
+            pin_tool_window(&window);
+        }
+
         let init = BRIDGE_JS.replace("__QS_LABEL__", &self.label);
         /* ⚠ v3.0.5：把真实版本号也注入 bridge.js（与 `__QS_LABEL__` 同一机制）。
          *
@@ -1302,6 +1357,7 @@ impl WebviewWindowBuilder {
                     handlers: Vec::new(),
                     visible: self.visible,
                     title: self.title.clone(),
+                    skip_taskbar: self.skip_taskbar,
                 },
             );
         });
