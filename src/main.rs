@@ -5432,6 +5432,14 @@ fn shutdown_common() {
      * 异步去抖（见 config::save_deferred）意味着最后一次改动可能还在槽里
      * 等 200ms 的窗口 —— 不 flush 就直接退进程，用户最后点的那个设置就丢了。 */
     crate::config::flush_saves();
+    /* v3.0.7：退出前同步还掉"等横条收起再还原"的那份剪贴板快照。
+     *
+     * `dismiss_bar` 里这活儿已经挪到后台线程（见 `bar_lifecycle::dismiss_bar`
+     * 的注释：那段重试最坏接近一秒，压在 `open_search` 的主线程上就是"点引擎
+     * 要等一会儿"）。但退出时后台线程可能还没被调度，进程就没了 —— 用户口径
+     * 是「横条消失后恢复剪贴板」，那这里就得**同步**补一次。
+     * 没有待还原的东西时它是空转（第一句就 take 到 None）。 */
+    crate::clip::restore_deferred();
     img_temp_cleanup();
     crate::trayhost::remove();
     /* v2.23.119：临时 WebView2 缓存（默认在 %TEMP%）退出即清。
@@ -13197,29 +13205,49 @@ fn open_search(engine: String, text: Option<String>) {
             tpl.replace("%s", &engines::encode_query(&query))
         };
         win::log(&format!("open_search: {engine} -> {}", redact_url(&url)));
-        /* r51 速度：**先收横条，再把拉浏览器丢到后台**。
-         * open::that() 在 Windows 上就是 ShellExecuteW，**会阻塞**（等 shell 找关联程序、
-         * 发 DDE，冷启动几百毫秒很常见）。原来 dismiss_bar() 压在这一行后面 ——
-         * 横条要等浏览器拉起来才肯收，用户看到的就是"点了没反应"。
-         * that_detached 把 ShellExecuteW 放到后台线程，这里立刻返回。 */
+        /* v3.0.7：**先把浏览器交给后台线程，再收横条**（两件事并行）。
+         *
+         * ⚠ 上一版这里是 `open::that_detached(url)`，注释还写着"把 ShellExecuteW
+         *   放到后台线程，这里立刻返回" —— **那句话是错的**。open 5 在 Windows 上
+         *   （默认开的 `shellexecute-on-windows` feature）`that_detached` 就是
+         *   直接调 `ShellExecuteExW`，函数体里**没有任何线程**（见
+         *   `open-5.x/src/windows.rs:293`）。而 `open_search` 是**同步命令**，
+         *   t.rs 的 `run_ipc` 把它整条跑在主线程上。于是"点一下引擎" =
+         *   在主线程上同步等 shell 找关联程序 + 和浏览器做 DDE 握手；浏览器
+         *   冷启动时这里能到秒级，期间 WebView2 的 IPC、横条的重绘、用户的下
+         *   一次点击全都在排队 —— 用户看到的就是"点了没反应，等一会儿浏览器
+         *   才蹦出来"。
+         *
+         * 现在主线程只剩"改状态 + 把窗口挪走"。实测这台机器上 Edge 已运行时
+         * ShellExecuteExW 本身是 12~96ms（偶发抖一下到近百），冷启动更久，
+         * 但那是**后台线程**的时间，不再挡着界面。
+         *
+         * AI 引擎那份"顺手放剪贴板"一起搬过去：`set_text` 同样要
+         * `OpenClipboard`，被别的程序占着时也要重试。
+         */
+        let ai_copy = (kind == config::EngineKind::Search
+            && is_ai_engine(&engine)
+            && cfg_with(|c| c.ai_copy_prompt))
+        .then(|| query.clone());
+        let t_open = std::time::Instant::now();
+        let eng = engine.clone();
+        std::thread::spawn(move || {
+            let _ = open::that(&url);
+            win::log(&format!(
+                "⏱ open_search: {eng} 后台 ShellExecuteEx 返回 = {}ms（此后浏览器自己加载）",
+                t_open.elapsed().as_millis()
+            ));
+            if let Some(q) = ai_copy {
+                clip::set_text(&q);
+            }
+        });
         dismiss_bar();
         dismissed = true;
-        let t_open = std::time::Instant::now();
-        let _ = open::that_detached(url);
         win::log(&format!(
-            "⏱ open_search: {engine} 进命令 → 收起横条 = {}ms（转后台 {}ms，浏览器此后在后台拉起）",
+            "⏱ open_search: {engine} 进命令 → 浏览器已发起 + 横条收起 = {}ms（起线程 {}ms）",
             t_cmd.elapsed().as_millis(),
             t_open.elapsed().as_millis()
         ));
-        // AI 站点大多是前端渲染，URL 参数能不能被吃进去取决于各家实现。
-        // 顺手把提问放一份到剪贴板：万一某个站点没自动填，用户点一下输入框
-        // Ctrl+V 就补上了，不至于白跑一趟。
-        if kind == config::EngineKind::Search
-            && is_ai_engine(&engine)
-            && cfg_with(|c| c.ai_copy_prompt)
-        {
-            clip::set_text(&query);
-        }
     }
     if let Ok(mut cfg) = st().cfg.lock() {
         cfg.last_engine = Some(engine.clone());
@@ -13280,13 +13308,20 @@ fn open_link(text: Option<String>) {
     if links.is_empty() {
         // 兜底：共享状态里的单条（老路），再没有就用这段文字本身
         let url = st().sel_url.lock().ok().and_then(|u| u.clone());
+        /* v3.0.7：同样**别在主线程上等 ShellExecuteEx**（`that_detached` 在
+         * Windows 上并不 detached，理由见 `open_search` 里那段长注释）。
+         * 这条是横条上的 🔗 按钮，和引擎是同一个热路径。 */
         if let Some(u) = url {
             win::log(&format!("open_link: 开 sel_url {}", redact_url(&u)));
-            let _ = open::that_detached(u);
+            std::thread::spawn(move || {
+                let _ = open::that(u);
+            });
         } else if !from_ui.trim().is_empty() {
-            let t = from_ui.trim();
+            let t = from_ui.trim().to_string();
             win::log(&format!("open_link: 判不出链接，直接开这段文字 {t}"));
-            let _ = open::that_detached(t);
+            std::thread::spawn(move || {
+                let _ = open::that(t);
+            });
         }
     } else {
         spawn_open_links(links);

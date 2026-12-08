@@ -20,8 +20,24 @@ pub(crate) static DISMISS_PENDING: std::sync::atomic::AtomicBool =
 pub(crate) fn dismiss_bar() {
     /* v2.23.61：横条收起 = 把"微信那次替用户按的复制"还原回去。
      * 用户口径：「选择文本就是复制，横条消失后恢复剪贴板」。
-     * 放在最前面：即使这次被挂起（`dismiss_held`），只要最终收起也会走到这里。 */
-    clip::restore_deferred();
+     * 放在最前面：即使这次被挂起（`dismiss_held`），只要最终收起也会走到这里。
+     *
+     * v3.0.7：**挪到后台线程**（本次"点引擎要等一会儿浏览器才出来"的一半原因）。
+     *
+     * 它内部是"读剪贴板 → 比对 → 还原"，读不进去就 80ms 一拍重试 6 次，
+     * 再加 `restore()` 自己的 `OpenClipboard` 重试 —— 最坏接近一秒。而
+     * `dismiss_bar()` 的调用点里有 `open_search`：那是**同步命令**，t.rs 的
+     * `run_ipc` 直接在主线程上跑它（见 t.rs `if is_async` 那段注释）。于是
+     * 用户点一下引擎，主线程先在这里等剪贴板，浏览器启动排在后面。
+     *
+     * 还原本来就没有"必须在这一帧完成"的理由：用户要的是"横条消失后剪贴板
+     * 是原来那份"，晚几十~几百毫秒完全等价。
+     *
+     * ⚠ 退出路径的兜底见 `shutdown_common()` —— 那边是**同步**调一次，
+     *   否则后台线程可能还没被调度，进程就没了。 */
+    if clip::deferred_pending() {
+        std::thread::spawn(clip::restore_deferred);
+    }
     if dismiss_held() {
         // 有人要收，但现在不许：记一笔，等 bar_hold(false) 时补上。
         DISMISS_PENDING.store(true, Ordering::SeqCst);

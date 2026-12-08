@@ -355,10 +355,26 @@ pub fn defer_restore(snap: Snapshot, expected: Option<String>) {
     }
 }
 
+/// 有没有"等横条收起再还原"的快照排着。
+///
+/// 给 `dismiss_bar` 用：绝大多数收起根本没有待还原的东西，先问一句就不用
+/// 为一个空快照开线程（`restore_deferred` 第一件事是 `take()`，空转也不慢，
+/// 但每次收起都 spawn 一个线程实在不划算 —— 横条收起是高频动作）。
+pub fn deferred_pending() -> bool {
+    DEFERRED.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
 /// 横条收起时调用：把上次延迟的那份还回去（内容被别人改过就不动）。
 ///
 /// v2.23.62：**重试**。收起那一刻剪贴板可能还被目标程序占着（微信复制完会握着
 /// 几百毫秒），一次 `OpenClipboard` 失败就放弃的话，用户看到的就是"没还原"。
+///
+/// v3.0.7：**调用方要把它放后台线程**。这里的重试预算是 6 × (10~20ms 打开 +
+/// 80ms 等待) ≈ 600ms，`restore()` 自己还有最多 30×10ms 的 `OpenClipboard`
+/// 重试 —— 最坏小一秒。原来它是同步跑在 `dismiss_bar()` 里的，而
+/// `dismiss_bar()` 被 `open_search`（同步命令 = 主线程）直接调用：用户点一下
+/// 引擎，主线程先去还原剪贴板，浏览器启动得排在后面。现在 `dismiss_bar`
+/// 只 spawn 一下（见 `bar_lifecycle::dismiss_bar`），本函数自己不管线程。
 pub fn restore_deferred() {
     let taken = DEFERRED.lock().ok().and_then(|mut g| g.take());
     let Some((snap, expected)) = taken else {

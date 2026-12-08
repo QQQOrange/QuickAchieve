@@ -100,8 +100,16 @@ pub(crate) fn open_clipboard_target() -> Result<String, String> {
 
     if let Some(u) = engines::text_to_url(&text) {
         let brief: String = u.chars().take(120).collect();
-        // `that_detached` 是"发起后立刻返回"的版本，不会卡住命令线程；
-        // 失败要把原因抛给前端，不能像以前那样静默吞掉。
+        /* ⚠ v3.0.7 更正：`that_detached` **在 Windows 上并不 detached**。
+         * open 5 默认开 `shellexecute-on-windows`，那条实现就是同步的
+         * `ShellExecuteExW`（`open-5.x/src/windows.rs:293`），函数体里没有线程。
+         * 也就是说这里仍然会在命令线程上等 shell + 浏览器的 DDE 握手。
+         *
+         * 这条**故意保持同步**：它的返回值要告诉前端"到底打开没有"
+         * （失败时 toast 得说清楚原因，不能谎报"已在浏览器打开"）。
+         * 横条引擎那条热路径已经改成后台线程了（见 `main.rs::open_search`），
+         * 这一条是剪贴板面板里的低频动作，几十毫秒的等待换一个准确的反馈，
+         * 划算。真要提速，得先想清楚"失败怎么告知" —— 那是另一个改动。 */
         match open::that_detached(u.as_str()) {
             Ok(()) => {
                 win::log(&format!("clip-direct: 打开网址 {brief}"));
