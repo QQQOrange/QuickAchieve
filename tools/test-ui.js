@@ -2257,6 +2257,93 @@ async function testBar() {
         eq('  跳的分页是 fav（写死成 ocr 就是用户报的 bug）', last && last.args.tab, 'fav');
         eq('  顺手别去 focus 某个引擎', last && last.args.focusEngine, null);
     }
+
+    /* ==================================================================
+     * v3.0.8：网格页「按快捷键不立刻出来」/「点格子要等一会」的回归
+     *
+     * 两条都是真机日志实锤之后才改的，所以必须留在这里防回头：
+     *
+     *  ① `renderGrid` 末尾那次 `pushLayout` 会被"尺寸没变就不发"的去重吃掉。
+     *     文字横条那条路在 `lastLayoutKey = ''` 之后立刻上报，网格分支原来
+     *     **直接 return**、既不清 key 也不补报 —— 于是连按两下同一个网格快捷键
+     *     （尺寸与上一轮完全相同）时，Rust **一条 layout_bar 都收不到**，只能
+     *     等 `spawn_bar_fallback` 那个 420ms 兜底线程。
+     *     真机：`21.459` 唤起 → `21.560` 被上一轮遗留的延迟重报量成文字横条的
+     *     117×81 → `21.733` 才由 260ms 延迟重报撑成 339×228。
+     *
+     *  ② 点格子之后 `gridOpenThenClose` 会 `bar_hold(true)` 挂住收起，再
+     *     `waitReady('foreign', 3200)` 每 70ms 轮询"目标窗口出现了没"、还要
+     *     连续两次命中才放开 —— 而网格是最上层窗口，就停在刚打开的浏览器
+     *     前面，用户看到的是"网格不动、什么都没发生"。
+     * ================================================================== */
+    console.log('');
+    console.log('--- 网格页：唤起一次到位、点格子立刻收 ---');
+    {
+        const GRID = {
+            rows: 3, cols: 3, cellW: 104, cellH: 76, gap: 8, radius: 12,
+            click: 'auto', allowAdd: true, showLabel: true,
+            items: ['百度', 'Google'],
+            pages: [{ id: 'p1', name: '默认', items: ['百度', 'Google'] }],
+            active: 0, app: 'chrome.exe', pageId: 'p1', pageName: '默认',
+            source: 'default', matched: true, fallback: '',
+        };
+        const showG = env.listeners.get('qs://show');
+        const layouts = () => env.calls.filter((c) => c.cmd === 'layout_bar');
+        const gridPayload = (extra) => Object.assign({
+            text: '', isUrl: false, viaCopy: false, ocrOnly: false, grid: GRID,
+        }, extra || {});
+
+        env.calls.length = 0;
+        showG({ payload: gridPayload() });
+        await flush();
+        ok('网格唤起会报一次 layout_bar（Rust 靠它才敢摆窗口）',
+            layouts().length > 0, 'layout_bar ×' + layouts().length);
+
+        /* 关键那一下：**载荷一模一样**（尺寸没变）也要再报一次。
+         * 没有 `lastLayoutKey = ''` 的话这一发会被去重吃掉 → 0 条。 */
+        env.calls.length = 0;
+        showG({ payload: gridPayload() });
+        await flush();
+        ok('连按第二次网格快捷键、尺寸完全相同，也必须真报一次' +
+            '（否则只能等 420ms 兜底线程，就是"按了要等一会"）',
+            layouts().length > 0,
+            '第二轮 layout_bar ×' + layouts().length + '（0 = 被去重吃掉）');
+
+        /* ---- 点格子：外部目标是"立刻收"，不再等目标窗口 ---- */
+        env.calls.length = 0;
+        await w.gridOpenThenClose(() => Promise.resolve(), '百度');
+        await flush();
+        const cmds = () => env.calls.map((c) => c.cmd).join(' / ');
+        ok('点外部格子不再挂起收起（bar_hold(true)）',
+            !env.calls.some((c) => c.cmd === 'bar_hold' && c.args.hold === true), cmds());
+        ok('  也不再轮询 probe_ready（那是"等目标窗口"，会把网格钉在屏幕上）',
+            !env.calls.some((c) => c.cmd === 'probe_ready'), cmds());
+        /* `shortcut_open`（智能直达）自己不收条 —— 闸门拆了必须在这儿补一次。
+         * 对已经自己收过条的命令是空操作（`dismiss_bar_now` 里 g.shown 已 false）。 */
+        ok('  成功后补一次 hide_bar（智能直达那条命令自己不收条）',
+            env.calls.some((c) => c.cmd === 'hide_bar'), cmds());
+
+        /* 失败时**不能**补收：网格要留在原处让用户重试 / 换一项。 */
+        env.calls.length = 0;
+        await w.gridOpenThenClose(() => Promise.reject('模拟打不开'), '百度');
+        await flush();
+        ok('打开失败时不补收，网格留在原处',
+            !env.calls.some((c) => c.cmd === 'hide_bar'), cmds());
+        ok('  并且在横条上说明没打开成功',
+            /没打开成功/.test($('tip').textContent || ''), $('tip').textContent);
+
+        /* 我们**自己的**窗口（OCR / 识图 / 框选）仍然走原来的闸门：
+         * 它们要在冻屏、建窗的时序上对齐，不能一并抢快。 */
+        env.calls.length = 0;
+        await w.gridOpenThenClose(() => Promise.resolve(), '文字识别', { ready: 'self', ms: 60 });
+        await flush();
+        ok('OCR 这类自家窗口仍然先挂起收起（保持原时序）',
+            env.calls.some((c) => c.cmd === 'bar_hold' && c.args.hold === true), cmds());
+        ok('  并且仍然轮询 probe_ready 等自家窗口出来',
+            env.calls.some((c) => c.cmd === 'probe_ready'), cmds());
+        ok('  等完再放开闸门（bar_hold(false)）',
+            env.calls.some((c) => c.cmd === 'bar_hold' && c.args.hold === false), cmds());
+    }
 }
 
 /* ================================================================== */

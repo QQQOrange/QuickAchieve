@@ -143,8 +143,21 @@ pub(crate) fn show_bar_at(
     }
     /* 横条的「按应用」解析：这次唤起的进程名命中专项配置就用它，否则用默认
      * `bar_list`。判定逻辑全在 `config::resolve_bar` 里（和网格页同一套），
-     * 这里只负责把结果塞进载荷。取进程名的口径和网格页完全一致（`trigger_app`）。 */
-    let bar_resolved = cfg_with(|c| config::resolve_bar(c, &trigger_app));
+     * 这里只负责把结果塞进载荷。取进程名的口径和网格页完全一致（`trigger_app`）。
+     *
+     * v3.0.8：**和网格载荷合并成一次加锁**（见 `grid_payload` 的文档）。
+     * `GRID_PENDING` 是原子，先 swap 出来，这次唤起到底画不画网格在这里就定了。 */
+    let want_grid = GRID_PENDING.swap(false, Ordering::SeqCst);
+    let (bar_resolved, grid_payload) = cfg_with(|c| {
+        (
+            config::resolve_bar(c, &trigger_app),
+            if want_grid {
+                grid_payload(c, &trigger_app)
+            } else {
+                Value::Null
+            },
+        )
+    });
     let _ = a.emit_to("bar", "qs://theme", theme);
     let _ = a.emit_to(
         "bar",
@@ -172,65 +185,7 @@ pub(crate) fn show_bar_at(
                 "matched": bar_resolved.matched,
                 "note": bar_resolved.note,
             },
-            "grid": if GRID_PENDING.swap(false, Ordering::SeqCst) {
-                let (rows, cols, cw, ch, gap, radius, click, allow_add, show_label, pages, gres) =
-                    cfg_with(|c| {
-                        /* 按应用选页 + 回退规则都在这一句里（见 config::resolve_grid_page）：
-                         * 应用有专项页就严格用它；专项页缺失/为空/内容全不可用 → 默认页。 */
-                        let gres = config::resolve_grid_page(c, &trigger_app);
-                        (
-                            c.grid_rows,
-                            c.grid_cols,
-                            c.grid_cell_w,
-                            c.grid_cell_h,
-                            c.grid_gap,
-                            c.grid_radius,
-                            c.grid_click.clone(),
-                            c.grid_allow_add,
-                            c.grid_show_label,
-                            c.grid_pages
-                                .iter()
-                                .map(|p| json!({
-                                    "id": p.id, "name": p.name, "items": p.items,
-                                }))
-                                .collect::<Vec<_>>(),
-                            gres,
-                        )
-                    });
-                json!({
-                    "rows": rows.clamp(1, 10),
-                    "cols": cols.clamp(1, 10),
-                    "cellW": cw.clamp(40, 260),
-                    "cellH": ch.clamp(40, 200),
-                    // 间距 / 格子圆角：和设置页预览共用同一个值，否则预览和
-                    // 真弹出来的格子对不上（用户点名要求"必须完全一致"）
-                    "gap": gap.clamp(0, 24),
-                    "radius": radius.clamp(0, 24),
-                    // 点格子的行为：auto = 有文字就搜；home = 永远开首页
-                    "click": click,
-                    // 空位能不能点开「添加内容」面板
-                    "allowAdd": allow_add,
-                    // 格子里显示名称还是只显示图标（false = 只有图标）
-                    "showLabel": show_label,
-                    // 当前页的内容（老字段，仍然给）
-                    "items": gres.resolved.items,
-                    // 多页：整份页列表 + 这次该显示第几页；`app` 是触发它的进程名，
-                    // 前端滚轮切页时把它一起回传，才能"记住这个应用看到哪页"。
-                    "pages": pages,
-                    "active": gres.index,
-                    "app": trigger_app,
-                    // 这次用的是哪一页、以及"专项 / 默认"的判定结果。
-                    // 回退时 `active` 已经是默认页下标，所以页名/页码/编辑
-                    // 全都指向同一页，不会自相矛盾。
-                    "pageId": gres.id,
-                    "pageName": gres.name,
-                    "source": gres.resolved.source,
-                    "matched": gres.resolved.matched,
-                    "fallback": gres.resolved.note,
-                })
-            } else {
-                Value::Null
-            },
+            "grid": grid_payload,
         }),
     );
     /* v2.11.0：删掉这里那段空的 `if !is_grid_show { }` 与它的注释。
@@ -245,6 +200,62 @@ pub(crate) fn show_bar_at(
 
     spawn_bar_fallback(gen);
     gen
+}
+
+/// 网格页载荷（`qs://show` 里的 `grid` 段）。
+///
+/// # 为什么它不自己加锁（v3.0.8）
+///
+/// 弹出路径原来要拿 **4 次** `cfg` 锁：锚点、横条内容、网格载荷、主题各一次。
+/// 每多拿一次就多一次撞上"别的线程正持锁"的机会（配置保存、WebDAV 自动备份、
+/// 自动取色、`cfg_snapshot` 整份克隆都在持锁做事），而弹出路径上撞一次就是
+/// 几百毫秒 —— 用户看到的是「按了快捷键没反应」。真机日志里就是这样：
+/// `show_bar: 耗时 锚点=198ms 让位=0ms 主题=426ms`，合计 952ms。
+///
+/// 所以这里收成"调用方持锁、我干活"的形态：横条内容和网格载荷共用同一次
+/// `cfg_with`，网格多出来的那次锁没了。**调用方必须已持有 `cfg` 锁**。
+fn grid_payload(c: &config::Config, trigger_app: &str) -> Value {
+    /* 按应用选页 + 回退规则都在这一句里（见 config::resolve_grid_page）：
+     * 应用有专项页就严格用它；专项页缺失/为空/内容全不可用 → 默认页。 */
+    let gres = config::resolve_grid_page(c, trigger_app);
+    // 整份页列表（每页只有 id / 名字 / item id 列表，很小 —— 格子内容是配置里
+    // 的引用，不是图标数据本身）。
+    let pages = c
+        .grid_pages
+        .iter()
+        .map(|p| json!({ "id": p.id, "name": p.name, "items": p.items }))
+        .collect::<Vec<_>>();
+    json!({
+        "rows": c.grid_rows.clamp(1, 10),
+        "cols": c.grid_cols.clamp(1, 10),
+        "cellW": c.grid_cell_w.clamp(40, 260),
+        "cellH": c.grid_cell_h.clamp(40, 200),
+        // 间距 / 格子圆角：和设置页预览共用同一个值，否则预览和
+        // 真弹出来的格子对不上（用户点名要求"必须完全一致"）
+        "gap": c.grid_gap.clamp(0, 24),
+        "radius": c.grid_radius.clamp(0, 24),
+        // 点格子的行为：auto = 有文字就搜；home = 永远开首页
+        "click": c.grid_click,
+        // 空位能不能点开「添加内容」面板
+        "allowAdd": c.grid_allow_add,
+        // 格子里显示名称还是只显示图标（false = 只有图标）
+        "showLabel": c.grid_show_label,
+        // 当前页的内容（老字段，仍然给）
+        "items": gres.resolved.items,
+        // 多页：整份页列表 + 这次该显示第几页；`app` 是触发它的进程名，
+        // 前端滚轮切页时把它一起回传，才能"记住这个应用看到哪页"。
+        "pages": pages,
+        "active": gres.index,
+        "app": trigger_app,
+        // 这次用的是哪一页、以及"专项 / 默认"的判定结果。
+        // 回退时 `active` 已经是默认页下标，所以页名/页码/编辑
+        // 全都指向同一页，不会自相矛盾。
+        "pageId": gres.id,
+        "pageName": gres.name,
+        "source": gres.resolved.source,
+        "matched": gres.resolved.matched,
+        "fallback": gres.resolved.note,
+    })
 }
 
 /// 这次唤起是在哪个软件、什么位置发生的 —— 收藏夹注入与网格页「按应用」都要用。

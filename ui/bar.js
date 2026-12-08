@@ -3351,6 +3351,47 @@ async function gridOpenThenClose(run, label, opts) {
     let released = false;
     let keepOpen = false;
     try {
+        /* ── v3.0.8：**打开别人的软件 / 浏览器不再"等目标窗口就绪"** ──────
+         *
+         * 以前这条路是：hold(true) 挂住收起 → 跑命令 → `waitReady('foreign',
+         * 3200)` 每 70ms 问一次后端、还要**连续两次**同一个窗口才算数 →
+         * 才放开闸门收网格。
+         *
+         * 代价（用户原话：「点下相应的功能也要等一会儿才能够真正的实现」）：
+         *   · 下限就是 70ms 一轮 × 2 次确认 + 两条 IPC；
+         *   · 浏览器/新窗口慢的时候，网格会一直挂在最上层 —— 而它正是**盖在
+         *     刚打开的那个窗口前面**的，用户看到的是"网格不动、什么都没发生"，
+         *     直到目标窗口把前台抢过去。日志里就有一次「等了 2600ms 没看到
+         *     目标窗口，仍然收起」。
+         *
+         * 这层闸门本来是给"启动完还要**往目标程序里发快捷键**"那条链用的
+         * （键早发会在空气里丢掉，见 `win::wait_app_ready` 的注释）。而
+         * `open_search` / `open_app` / `shortcut_open` 这几条命令**自己就会
+         * 调 `dismiss_bar`**，不需要前端再等：命令一返回，网格已经在往外挪了。
+         *
+         * 所以外部目标一律走"立刻收"：跑完命令就完事，失败才把网格留在原处
+         * 提示重试（失败分支里命令是**在 dismiss 之前**返回 Err 的，网格还在）。
+         * OCR / 识图 / 框选这些产物是**我们自己的窗口**，继续走原来的闸门
+         * （它们要在冻屏、建窗这些时序上对齐，见上面 waitReady 的注释）。 */
+        if (ready === 'foreign') {
+            try {
+                await run();
+            } catch (e) {
+                released = true;    // 别让 finally 补收：报错时网格要留着让人重试
+                const why = String((e && e.message) || e || '').slice(0, 60);
+                showBarTip((label ? label + '：' : '') + '没打开成功' + (why ? '（' + why + '）' : ''));
+                return;
+            }
+            released = true;        // 命令内部已经 dismiss_bar，不用再补一次
+            /* 但**所有**外部命令里只有 `open_search` / `open_app` 自己收条，
+             * `shortcut_open`（智能直达格子）只把目标交给系统、不碰横条 ——
+             * 以前这一下是靠上面那道闸门的 `bar_hold(false)` 补收的，闸门拆了
+             * 就得在这儿补。`dismiss_bar_now` 在"已经是收着的"时直接提前返回
+             * （`g.shown == false`），所以对已经收过条的那几条命令是空操作，
+             * 不会重复发 `qs://hidden`、也不会把焦点回填一遍。 */
+            invoke('hide_bar').catch(() => { });
+            return;
+        }
         try { await invoke('bar_hold', { hold: true }); } catch (_) { }
         let err = null;
         try {
@@ -6174,6 +6215,26 @@ listen('qs://show', (ev) => {
          * 就带过来了：格子还带着 ×、空位也还能点。用户口径：
          * 「网格页不应保留上一次选择过的按钮或功能」。 */
         resetGridTransient();
+        /* ⚠⚠ v3.0.8：**网格这儿的去重必须作废** —— 这是"按快捷键网格页不
+         * 立刻出来"的真正元凶（真机日志实锤，见 docs/RELEASE-v3.0.8.md）。
+         *
+         * `pushLayout` 末尾有一道"尺寸没变就不发"的去重（为了断面板反馈环）。
+         * 文字横条那条路在 `lastLayoutKey = ''` 之后立刻上报，所以不受影响；
+         * 而网格分支原来**直接 return**，既不清 key 也不补报。
+         *
+         * 后果（`%APPDATA%\QuickAchieve\log.txt` 实测）：
+         *   21.459 连按第二次网格快捷键 → renderGrid 同步量出 339×228
+         *          → 与上一轮**完全相同** → 被去重吃掉，Rust 一条都没收到；
+         *   21.560 上一轮遗留的"700ms 延迟重报"抢先跑，量到的是**文字横条**
+         *          的 117×81 → 窗口先按小尺寸上屏；
+         *   21.733 这一轮的"260ms 延迟重报"才把 339×228 送上去 → 窗口才撑开。
+         * 用户看到的就是「按了要等一会儿才出来」，而且中间先闪一个小框。
+         *
+         * 清掉 key 之后，renderGrid 末尾那一次同步 pushLayout 必然真的发出去
+         * → 窗口按网格尺寸一次摆到位（实测端到端 6~10ms）。
+         * 网格模式下没有任何面板会开合，不存在"尺寸互相追着改"的反馈环，
+         * 所以这里每轮多报一条 IPC 不会把环引回来。 */
+        lastLayoutKey = '';
         renderGrid(p.grid);
         return;
     }
@@ -6271,8 +6332,21 @@ listen('qs://show', (ev) => {
     //   渲染当下量了一次 —— 后端按"小一号"的尺寸摆的窗口，图标一到齐横条
     //   长出去，屏幕边缘那侧就会有一截跑到屏幕外（用户报的就是这个）。
     //   补两次延迟重报，让后端拿最终尺寸重新钳制位置。
-    setTimeout(() => { if (!panelEl.hidden || !barEl.hidden) pushLayout(); }, 260);
-    setTimeout(() => { if (!panelEl.hidden || !barEl.hidden) pushLayout(); }, 700);
+    //
+    /* ⚠⚠ v3.0.8：**这两个定时器必须只在"自己那一轮"里跑**。
+     *   它们不随横条收起而取消（收条只是把窗口挪出屏外，JS 照跑），于是上一轮
+     *   排下的 700ms 重报会**插到下一轮唤起里**，量的还是那一轮正在换掉的旧
+     *   DOM。真机日志里就是这样：21.459 唤起的网格，21.560 被上一轮的定时器
+     *   量成了文字横条的 117×81，窗口先按这个错尺寸上屏，173ms 后才撑开。
+     *   和 `barSession` 对一下就能确定"我是不是已经过期了"。 */
+    const layoutSess = barSession;
+    const lateLayout = () => {
+        if (barSession !== layoutSess) return;             // 已经换了一轮：作废
+        if (panelEl.hidden && barEl.hidden) return;        // 面板/横条都收起来了
+        pushLayout();
+    };
+    setTimeout(lateLayout, 260);
+    setTimeout(lateLayout, 700);
     /* ⚠ 诊断上报只在调试构建里跑（`QS_DEBUG=1` 时后端把 debug 塞进配置）。
      *   以前这里无条件 `setTimeout(dumpState, 60)` —— 而 dumpState 会读一整套
      *   盒模型再发一条 IPC，`qs://show` 实测一次触发 6 次，等于每次划词都白做

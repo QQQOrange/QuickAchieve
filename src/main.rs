@@ -571,24 +571,84 @@ fn theme_dark_from(theme: &str, system_light: Option<bool>) -> bool {
 /// Windows 日/夜间模式决定（theme_dark_from）。
 fn current_theme() -> Value {
     let theme = cfg_with(|c| c.theme.clone());
+    /* ⚠ v3.0.8：**弹出路径上不许反复问系统**。
+     *
+     * `current_theme()` 的唯一调用点是 `show_bar_at`（弹出）和设置页那一次
+     * 手动刷新 —— 也就是说它整个就是"每次弹出都要跑一遍"的热路径。
+     * 而 `theme_dark_from` 要读注册表（`apps_use_light_theme` 两次
+     * `RegOpenKeyExW`+`RegQueryValueExW`），`needs_detection` 那条更是要抓屏
+     * 3~5 帧。
+     *
+     * 实测代价（`%APPDATA%\QuickAchieve\log.txt` 11:17:20 那一轮）：
+     *   `show_bar: 耗时 锚点=198ms 让位=0ms 主题=426ms` → 前置合计 **952ms**。
+     * 同一次唤起里"锚点"那段也只要拿一次 cfg 锁，两个数字一起指向同一类问题：
+     * 弹出路径每多做一次"拿锁 / 问系统"，就多一次撞上别的线程（配置保存、
+     * WebDAV 备份、自动取色）的机会 —— 一撞就是几百毫秒，而用户只看到
+     * 「按了快捷键没反应」。
+     *
+     * 明暗这种东西**几秒内不会变**，所以给一个 800ms 的记忆：
+     *   · 连续弹出（用户按键那一串）只问一次系统；
+     *   · 用户在设置里改主题，最坏 800ms 后生效 —— 比"每次弹都问一遍"划算得多。
+     * 关闭这个记忆的办法：不设置任何开关，直接删掉这段（它只是缓存）。 */
+    if let Some(dark) = theme_memo_get() {
+        return json!({ "dark": dark, "bg": Value::Null });
+    }
     /* v2.23.66：「跟随页面」—— 看光标附近那块 UI 是深色还是浅色。
      *
      * 判据是**多帧稳定性**（见 `autotheme`）：视频/动画的像素帧间变化大，
      * 整块丢掉，只拿静态 UI 的亮度做决定。判断不出来（全在动 / 灰区）就
      * 落回系统偏好，不会硬猜。 */
+    let mut out = None;
     if crate::autotheme::needs_detection(&theme) {
         if let Some(dark) = crate::autotheme::detect_cached() {
-            return json!({ "dark": dark, "bg": Value::Null });
+            out = Some(dark);
+        } else {
+            win::log("autotheme: 判不出来（画面在动/灰区）—— 落回系统偏好");
         }
-        win::log("autotheme: 判不出来（画面在动/灰区）—— 落回系统偏好");
     }
     // 显式的亮/暗不需要读系统偏好；只有「跟随系统」或自动取色兜底才查。
-    let dark = match theme.as_str() {
+    let dark = out.unwrap_or_else(|| match theme.as_str() {
         "light" => false,
         "dark" => true,
         _ => theme_dark_from(&theme, win::apps_use_light_theme()),
-    };
+    });
+    theme_memo_set(dark);
     json!({ "dark": dark, "bg": Value::Null })
+}
+
+/// 主题判定的记忆（见 [`current_theme`] 里那段 v3.0.8 说明）。
+///
+/// 只用两个原子变量，**不加锁** —— 缓存本身要是还要抢锁，就失去了意义。
+/// `AT == u64::MAX` 表示"还没算过"（`mono_ms()` 从 0 开始，不会撞上）。
+const THEME_MEMO_TTL_MS: u64 = 800;
+static THEME_MEMO_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static THEME_MEMO_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn theme_memo_get() -> Option<bool> {
+    let at = THEME_MEMO_AT.load(Ordering::Relaxed);
+    if !theme_memo_fresh(at, mono_ms(), THEME_MEMO_TTL_MS) {
+        return None;
+    }
+    Some(THEME_MEMO_DARK.load(Ordering::Relaxed))
+}
+
+/// 纯逻辑：这份缓存还能不能用（抽出来是为了能单测边界，不依赖真时钟）。
+fn theme_memo_fresh(at: u64, now: u64, ttl: u64) -> bool {
+    /* `u64::MAX` = 从来没算过。
+     * ⚠ 这里必须写成 `now >= at && now - at < ttl`，不能用 `now.saturating_sub(at)`：
+     * 时钟回绕（`now < at`）时 saturating_sub 会给出 **0**，于是"很久以前算过"
+     * 的那份缓存会被判成"刚刚算过"，一直命中下去 —— 明暗就永远不再刷新了。
+     * 这条是单测抓出来的（`主题缓存只在有效期内命中` 里"回绕一律当过期"那条）。 */
+    at != u64::MAX && now >= at && now - at < ttl
+}
+
+fn theme_memo_set(dark: bool) {
+    /* 顺序：先把时间戳打成"无效"，再写值，最后盖上新的时间戳。
+     * 反过来写（先写值再写时间戳）会让读侧有可能看到"新的时间戳 + 旧的值" ——
+     * 那就用上一轮的明暗去画这一轮的横条，正是缓存最容易出的那种错。 */
+    THEME_MEMO_AT.store(u64::MAX, Ordering::Relaxed);
+    THEME_MEMO_DARK.store(dark, Ordering::Relaxed);
+    THEME_MEMO_AT.store(mono_ms(), Ordering::Relaxed);
 }
 
 /* ================================================================== */
@@ -13434,8 +13494,23 @@ fn init_state() {
 /// `GPU process isn't usable. Goodbye.`），结果是窗口在、JS 在跑、但一个像素都不画 ——
 /// 之前排查很久的"横条黑/透明"就是这个。只关 GPU 进程的沙箱，渲染器沙箱保持完整。
 /// 前面那串是 Tauri 默认参数（wry 里 additional_browser_args 会**整体替换**默认值，所以必须带上）。
-const DEFAULT_WV_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu-sandbox";
+///
+/// # `CalculateNativeWinOcclusion` 为什么必须关掉（v3.0.8）
+///
+/// 横条/网格页**只有一块窗口**，收回时不是隐藏、而是整块挪到
+/// `(-20000, -20000)`（见 `bar_geo::OFFSCREEN`）。对 Chromium 来说，这窗口
+/// 确实"被遮挡 / 不在任何显示器上" —— 它会据此把渲染器降频、把合成面挂起。
+/// 于是下次唤起时 `SetWindowPos(SWP_SHOWWINDOW)` 立刻返回（实测端到端
+/// **3~10ms**，日志 `⏱ 端到端 show_bar→窗口可见` 一抓一大把），可**第一帧
+/// 要等渲染器被唤醒**才能画出来。用户看到的就是「按了快捷键，窗口位置对了，
+/// 但内容是过一会儿才冒出来」—— 也就是他说的"网格页出现得慢"。
+///
+/// 关掉之后渲染器一直醒着，窗口一挪回来就能直接出帧。
+/// 代价可以忽略：横条页面没有任何常驻的 `requestAnimationFrame` 循环
+/// （全是一次性的入场动画/尺寸上报），醒着也不会空转。
+/// `--disable-backgrounding-occluded-windows` 是同一件事的另一个开关名
+/// （不同 Chromium 版本读的 key 不一样），两个都给上，不指望单一 key 管事。
+const DEFAULT_WV_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-gpu-sandbox";
 
 /// 所有 WebView2 窗口**必须带同一套** additional_browser_args。
 ///
@@ -15605,6 +15680,25 @@ mod tests {
 
     use super::*;
     use crate::text_ops::text_op_punct;
+
+    /// 主题判定的 800ms 记忆：边界必须准，否则横条会用上一轮的明暗去配色。
+    ///
+    /// 这条缓存是 v3.0.8 为"按快捷键弹出慢"加的（见 `current_theme` 的注释）——
+    /// 弹出路径原来每次都要读注册表问系统偏好，实测出现过 `主题=426ms`。
+    #[test]
+    fn 主题缓存只在有效期内命中() {
+        const TTL: u64 = 800;
+        // 从来没算过：`u64::MAX` 是"无效"哨兵，绝不能被当成"很久以前算过"
+        assert!(!theme_memo_fresh(u64::MAX, 0, TTL), "没算过不能命中");
+        assert!(!theme_memo_fresh(u64::MAX, 100_000, TTL), "没算过不能命中");
+        // 刚算过 / 差 1ms 到期：都算新鲜
+        assert!(theme_memo_fresh(1000, 1000, TTL), "刚算过必须命中");
+        assert!(theme_memo_fresh(1000, 1799, TTL), "差 1ms 到期仍然新鲜");
+        // 正好到期：过期（和 `autotheme::cache_hit` 同一口径）
+        assert!(!theme_memo_fresh(1000, 1800, TTL), "正好到期必须重算");
+        // 时钟回绕（now < at）：只能判过期，不能靠减法下溢算出个巨大值
+        assert!(!theme_memo_fresh(5000, 0, TTL), "回绕一律当过期");
+    }
 
     /// 标点全角/半角互转：**引号必须成对**，不能一对一查表。
     ///
