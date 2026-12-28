@@ -28,10 +28,36 @@ function val(blk, k) { const m = blk.match(new RegExp('--' + k + ':\\s*([^;]+);'
 const mediaBlk = block(/@media \(prefers-color-scheme: dark\)\s*\{[\s\S]*?\n\}/);
 const darkBlk = block(/:root\[data-theme="dark"\]\s*\{[\s\S]*?\n\}/);
 let sameDark = true, diffs = [];
-for (const k of ['bg', 'card', 'fg', 'fg-dim', 'line', 'hover', 'accent', 'danger', 'ok', 'warn']) {
+for (const k of ['bg', 'card', 'fg', 'fg-dim', 'line', 'hover', 'accent', 'danger', 'ok', 'warn',
+    'tag-open-fg', 'tag-open-bg', 'tag-hot-fg', 'tag-hot-bg']) {
     if (val(mediaBlk, k) !== val(darkBlk, k)) { sameDark = false; diffs.push(k + '[' + val(mediaBlk, k) + ' vs ' + val(darkBlk, k) + ']'); }
 }
 chk('系统深色与强制暗色令牌完全一致', sameDark, diffs.join(' '));
+
+// v3.0.10：语义标签色与品牌渐变第二色必须四段齐全（浅色默认在 :root，深色两段一致）
+const rootBlk = block(/:root\s*\{[\s\S]*?\n\}/);
+const lightBlk = block(/:root\[data-theme="light"\]\s*\{[\s\S]*?\n\}/);
+for (const k of ['accent-2', 'tag-open-fg', 'tag-open-bg', 'tag-hot-fg', 'tag-hot-bg']) {
+    chk('theme.css 浅色默认有 --' + k, val(rootBlk, k) !== '', val(rootBlk, k));
+}
+for (const k of ['tag-open-fg', 'tag-open-bg', 'tag-hot-fg', 'tag-hot-bg']) {
+    chk('theme.css 强制亮色有 --' + k, val(lightBlk, k) !== '', val(lightBlk, k));
+}
+// 组件样式里不许再出现这些已经收成令牌的硬编码色（防回潮）
+// 先剥注释、再去掉自定义属性定义行（令牌定义处本来就该写色值），只看真正的规则体
+function stripNoise(css) {
+    return css.replace(/\/\*[\s\S]*?\*\//g, '')
+        .split(/\r?\n/)
+        .filter(l => !/^\s*--[\w-]+\s*:/.test(l))
+        .join('\n');
+}
+const sCss = stripNoise(fs.readFileSync(P + 'settings.css', 'utf8'));
+const bCss = stripNoise(fs.readFileSync(P + 'bar.css', 'utf8'));
+const legacy = ['#7A5AF8', '#0E8A6D', '#3ECFA5', '#B45309', '#FBBF24', '#d64545', '#d98b2b', '#c07a1c', '#1f9d55', '#17804a', '#DC2626', '#B91C1C'];
+for (const [f, css] of [['settings.css', sCss], ['bar.css', bCss]]) {
+    const hit = legacy.filter(c => new RegExp(c, 'i').test(css));
+    chk(f + ' 不再硬编码语义色值', hit.length === 0, hit.join(' '));
+}
 
 for (const f of ['settings.html', 'ocr.html', 'trans.html', 'iconedit.html']) {
     const h = fs.readFileSync(P + f, 'utf8');

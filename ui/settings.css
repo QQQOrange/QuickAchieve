@@ -68,7 +68,7 @@ body { display: flex; flex-direction: column; overflow: hidden; }
     width: 11px; height: 11px; border-radius: 50%;
     /* v2.23.34：品牌渐变里的起色原来是旧靛蓝 #4E6EF2，和全软件强调色 (#3B7DFF) 不是一套；
      * 现在起色跟 --accent 走，只留一个紫色端做渐变层次。 */
-    background: linear-gradient(135deg, var(--accent), #7A5AF8);
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
@@ -247,7 +247,7 @@ main::-webkit-scrollbar-thumb:hover { background: var(--fg-dim); }
     border-radius: 2px;
     background: linear-gradient(180deg,
         var(--accent),
-        color-mix(in srgb, var(--accent) 55%, #7A5AF8));
+        color-mix(in srgb, var(--accent) 55%, var(--accent-2)));
 }
 
 .card h2 small { font-size: 11px; font-weight: 400; color: var(--fg-dim); }
@@ -1225,7 +1225,7 @@ body.idx-on .to-top { bottom: 56px; }
 .ocr-diag .od-ms {
     flex: 0 0 72px;
     text-align: right;
-    color: color-mix(in srgb, #2FA84F 75%, var(--fg));
+    color: color-mix(in srgb, var(--ok) 75%, var(--fg));
     font-variant-numeric: tabular-nums;
     font-family: var(--font-mono);
 }
@@ -1246,8 +1246,8 @@ body.idx-on .to-top { bottom: 56px; }
 .hotkey-row .btn[disabled] { opacity: .45; cursor: default; }
 /* 录制态：按钮变成"正在等按键"，用琥珀色区分，和快捷键引擎那颗「录制…」一致 */
 .hotkey-row .btn.rec {
-    color: #B45309;
-    border-color: rgba(217, 119, 6, .5);
+    color: var(--tag-hot-fg);
+    border-color: color-mix(in srgb, var(--tag-hot-fg) 55%, transparent);
 }
 
 .btn {
@@ -1610,11 +1610,7 @@ body.idx-on .to-top { bottom: 56px; }
 .upd-note-tip {
     margin-top: 9px;
     font-size: 11.5px;
-    color: #0E8A6D;
-}
-:root[data-theme="dark"] .upd-note-tip { color: #3ECFA5; }
-@media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) .upd-note-tip { color: #3ECFA5; }
+    color: var(--tag-open-fg);
 }
 
 .hint { margin-top: 10px; font-size: 11.5px; color: var(--fg-dim); }
@@ -2373,27 +2369,18 @@ body.idx-on .to-top { bottom: 56px; }
     vertical-align: 1px;
 }
 .item .nm .kb.open {
-    color: #0E8A6D;
-    background: rgba(14, 138, 109, .12);
+    color: var(--tag-open-fg);
+    background: var(--tag-open-bg);
 }
-/* ⚠ 深色徽标**只在深色下生效**。
- *   以前这里写的是 `:root:not([data-theme="light"])`，它不带 @media —— 于是
- *   任何"没显式选亮色"的用户（= 默认「跟随系统」且系统是亮色）也会吃到深色
- *   配色：`#3ECFA5` 落在白卡片上对比度只有 ~1.9:1，远低于 4.5:1，等于看不清。
- *   规则收敛成两条：显式深色 + 系统深色（后者只对"跟随系统"生效）。 */
-:root[data-theme="dark"] .item .nm .kb.open { color: #3ECFA5; background: rgba(62, 207, 165, .14); }
-@media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) .item .nm .kb.open { color: #3ECFA5; background: rgba(62, 207, 165, .14); }
-}
+/* ⚠ 深色徽标由 `--tag-open-fg / --tag-open-bg` 在 theme.css 的三档主题里各自定义，
+ *   这里不再写 `:root:not([data-theme="light"])` 那种不带 @media 的重写 —— 以前它会让
+ *   「跟随系统且系统是亮色」的用户也吃到深色配色（#3ECFA5 落在白卡片上对比度 ~1.9:1）。
+ *   改动配色只改 theme.css 四段令牌即可。 */
 /* 快捷键类徽标：琥珀色 —— 它真的会去按别的软件的快捷键，比打开页面更"有后果"，
    颜色要比打开类更抓眼，和面板格子的 .ck.hot 同一套色。 */
 .item .nm .kb.hot {
-    color: #B45309;
-    background: rgba(217, 119, 6, .14);
-}
-:root[data-theme="dark"] .item .nm .kb.hot { color: #FBBF24; background: rgba(251, 191, 36, .16); }
-@media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) .item .nm .kb.hot { color: #FBBF24; background: rgba(251, 191, 36, .16); }
+    color: var(--tag-hot-fg);
+    background: var(--tag-hot-bg);
 }
 /* v2.9.0：**这一项是否已在横条**，就贴在类型气泡（搜 / 开 / 快捷键）旁边。
  *   · `.inbar-add`：还没加 —— 一颗小按钮，点一下直接加进横条；
@@ -2428,16 +2415,12 @@ body.idx-on .to-top { bottom: 56px; }
     border-radius: var(--radius-xs);
     font-size: 10.5px;
     line-height: 16px;
-    color: #0E8A6D;
-    background: rgba(14, 138, 109, .12);
+    color: var(--tag-open-fg);
+    background: var(--tag-open-bg);
     vertical-align: 1px;
 }
 
-/* 深色下换成亮一档的青绿（同 .kb.open 的处理，保证 4.5:1 对比度） */
-:root[data-theme="dark"] .item .nm .inbar-tag { color: #3ECFA5; background: rgba(62, 207, 165, .14); }
-@media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) .item .nm .inbar-tag { color: #3ECFA5; background: rgba(62, 207, 165, .14); }
-}
+/* 深色下的亮一档青绿由 theme.css 的 --tag-open-* 令牌负责（同 .kb.open） */
 
 /* 快捷键类的按键序列小字（自定义引擎行里替代 URL 显示） */
 .item .nm .chot {
@@ -2456,8 +2439,8 @@ body.idx-on .to-top { bottom: 56px; }
 .cform-hotrow .txt { flex: 1; }
 .cform-hotrow .btn { flex: none; }
 .cform-hotrow .btn.rec {
-    color: #B45309;
-    border-color: rgba(217, 119, 6, .5);
+    color: var(--tag-hot-fg);
+    border-color: color-mix(in srgb, var(--tag-hot-fg) 55%, transparent);
 }
 
 /* r58：「快捷键引擎 → 绑定应用」那一块。
@@ -3229,28 +3212,11 @@ body.fav-item-dragging * { cursor: grabbing !important; }
 }
 
 /* ------------------------ 本地 OCR 环境检测卡片 ------------------------
-   语义色（就绪 / 待补充）三套主题各定义一份，和 --shadow 同一套路：
-   浅色下深字、深色下亮字，保证文字和底色的对比度两边都够。 */
-@media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) {
-        --ok: #52BE71;
-        --ok-bg: rgba(82, 190, 113, .13);
-        --warn: #E0A33C;
-        --warn-bg: rgba(224, 163, 60, .13);
-    }
-}
-:root[data-theme="dark"] {
-    --ok: #52BE71;
-    --ok-bg: rgba(82, 190, 113, .13);
-    --warn: #E0A33C;
-    --warn-bg: rgba(224, 163, 60, .13);
-}
-:root[data-theme="light"] {
-    --ok: #2E9E4F;
-    --ok-bg: rgba(46, 158, 79, .09);
-    --warn: #B26A00;
-    --warn-bg: rgba(214, 138, 10, .11);
-}
+   语义色（就绪 / 待补充）在 theme.css 的四段主题令牌里各定义一份
+   （浅色 / 跟随系统深色 / 强制暗 / 强制亮），和 --shadow 同一套路：
+   浅色下深字、深色下亮字，保证文字和底色的对比度两边都够。
+   v3.0.10：settings.css 里原本又抄了一遍 --ok/--ok-bg/--warn/--warn-bg ——
+   和 theme.css 完全重复，改一处漏一处就会漂移，这里删掉，只留这一条说明。 */
 
 .dep-box {
     display: flex;
@@ -3385,9 +3351,9 @@ body.fav-item-dragging * { cursor: grabbing !important; }
 }
 
 .eng-tag.warn {
-    border-color: color-mix(in srgb, #d64545 55%, transparent);
-    background: color-mix(in srgb, #d64545 12%, transparent);
-    color: #d64545;
+    border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    color: var(--danger);
 }
 
 /* ======================= r54 识图搜索那几行 =======================
@@ -3444,15 +3410,15 @@ body.fav-item-dragging * { cursor: grabbing !important; }
  *   交出去的走法，应该一眼看出"这家最省事"。 */
 .eng-tag.mode-page,
 .eng-tag.mode-url {
-    border-color: color-mix(in srgb, #d98b2b 55%, transparent);
-    background: color-mix(in srgb, #d98b2b 12%, transparent);
-    color: #c07a1c;
+    border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+    background: color-mix(in srgb, var(--warn) 12%, transparent);
+    color: var(--warn);
 }
 
 .eng-tag.mode-form {
-    border-color: color-mix(in srgb, #1f9d55 55%, transparent);
-    background: color-mix(in srgb, #1f9d55 12%, transparent);
-    color: #17804a;
+    border-color: color-mix(in srgb, var(--ok) 55%, transparent);
+    background: color-mix(in srgb, var(--ok) 12%, transparent);
+    color: var(--ok);
 }
 
 /* ======================= r56：识图引擎一行一家 =======================
@@ -3486,7 +3452,7 @@ body.fav-item-dragging * { cursor: grabbing !important; }
     font-size: 12px; font-weight: 600;
     /* v2.23.34：品牌渐变里的起色原来是旧靛蓝 #4E6EF2，和全软件强调色 (#3B7DFF) 不是一套；
      * 现在起色跟 --accent 走，只留一个紫色端做渐变层次。 */
-    background: linear-gradient(135deg, var(--accent), #7A5AF8);
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
     color: #fff;
 }
 
@@ -3552,8 +3518,8 @@ body.fav-item-dragging * { cursor: grabbing !important; }
 .exp-row:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); }
 
 .exp-row.private {
-    border-color: color-mix(in srgb, #d64545 40%, transparent);
-    background: color-mix(in srgb, #d64545 7%, transparent);
+    border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+    background: color-mix(in srgb, var(--danger) 7%, transparent);
 }
 
 .exp-row input {
@@ -3588,8 +3554,8 @@ body.fav-item-dragging * { cursor: grabbing !important; }
     font-weight: 600;
     padding: 2px 5px;
     border-radius: var(--radius-pill);
-    color: #d64545;
-    background: color-mix(in srgb, #d64545 12%, transparent);
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
     vertical-align: 1px;
 }
 
@@ -3665,7 +3631,7 @@ body.fav-item-dragging * { cursor: grabbing !important; }
 }
 
 /* 勾了但这家没配凭据：勾是勾上了，识别时会跳过 —— 当场标红，别等识别完才发现 */
-.multi-chip.warn { border-color: color-mix(in srgb, #d64545 55%, transparent); }
+.multi-chip.warn { border-color: color-mix(in srgb, var(--danger) 55%, transparent); }
 
 .multi-tick {
     font-size: 10px;
@@ -3675,9 +3641,9 @@ body.fav-item-dragging * { cursor: grabbing !important; }
 .multi-warn {
     font-style: normal;
     font-size: 10px;
-    color: #d64545;
+    color: var(--danger);
     padding-left: 5px;
-    border-left: 1px solid color-mix(in srgb, #d64545 40%, transparent);
+    border-left: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
 }
 
 .cred-box {
@@ -3722,8 +3688,8 @@ body.fav-item-dragging * { cursor: grabbing !important; }
     word-break: break-all;
 }
 
-.cred-status.ok { color: #1f9d55; }
-.cred-status.bad { color: #d64545; }
+.cred-status.ok { color: var(--ok); }
+.cred-status.bad { color: var(--danger); }
 
 /* r72：API Key / 密钥默认密码框，框尾一颗眼睛切换可见性。
  * 按钮绝对定位在输入框右端（.txt 右侧留出 30px 内边距给它）。 */
@@ -3808,7 +3774,7 @@ body.fav-item-dragging * { cursor: grabbing !important; }
 }
 
 .cred-model-item:hover { background: var(--hover); }
-.cred-model-item.sel { background: rgba(59, 125, 255, .12); color: var(--accent); }
+.cred-model-item.sel { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
 .cred-model-item .cm-id { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 「能看图」徽标：小胶囊，排在前面的那些基本都带它 */
@@ -3818,12 +3784,12 @@ body.fav-item-dragging * { cursor: grabbing !important; }
     line-height: 1;
     padding: 2px 5px;
     border-radius: var(--radius-xs);
-    background: rgba(31, 157, 85, .15);
-    color: #1f9d55;
+    background: color-mix(in srgb, var(--ok) 15%, transparent);
+    color: var(--ok);
     flex: none;
 }
 
-.cred-model-item.sel .v-badge { background: rgba(59, 125, 255, .18); color: var(--accent); }
+.cred-model-item.sel .v-badge { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
 
 /* 顶部总判横幅：全就绪（绿）/ 有缺失（黄） */
 .dep-banner {

@@ -6,6 +6,35 @@
 ---
 
 
+## v3.0.10 — 2026-12-28
+
+> 收尾版：修 binwatch 在旧 exe 被改名 `.old-*` 后永不交班；自动取色改后台异步判定；
+> CSS 语义色收敛到令牌并在检查脚本里加防回潮断言。
+
+### 交班与更新
+
+- `binwatch_tick` 新增 `old_backup_original_name` / `binwatch_probe_path`：
+  当前 exe 被部署脚本改名成 `QuickAchieve.exe.old-X.Y.Z` 时，优先探同目录原路径的
+  exe 版本，不再读到自己这一版导致永不交班；读不到版本时记一次日志。
+
+### 自动取色
+
+- `autotheme::cached_for_foreground()` 只读 3 秒缓存不抓屏；`current_theme()` 未命中
+  时先按系统偏好显示，并由 `warm_autotheme_async()` 在后台线程判定，成功后作废主题
+  记忆并补发 `qs://theme`。1.5 秒冷却 + 在途去重，避免判不出来的画面反复抓屏。
+
+### 界面配色令牌
+
+- `theme.css` 新增 `--accent-2`、`--tag-open-fg/bg`、`--tag-hot-fg/bg`（四段齐全）；
+  `settings.css`、`bar.css`（`--qs-tag-open-*` / `--qs-tag-hot-*` / `--qs-danger`）
+  的对应硬编码色值全部改走令牌；删除 `settings.css` 里重复的 `--ok/--warn` 令牌块。
+- `tools/theme-consistency-check.js`：新令牌纳入深色逐值比对、新增浅色/强制亮色齐全检查
+  与「组件样式不再硬编码语义色」防回潮检查。
+
+### 测试
+
+- `cargo test -- --test-threads=1`：591 passed / 0 failed / 3 ignored。
+
 ## v3.0.9 — 2026-12-28
 
 > 全面审查后的系统修复批次：主线程清掉所有同步重活；钩子瘦身、IPC 队列与锁屏门控收口；

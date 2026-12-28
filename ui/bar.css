@@ -92,6 +92,15 @@ body {
      * 
 gba(14,116,144,.10) 那个旧品牌青色的写死回退，和蓝色强调色不是一套。 */
     --qs-accent-soft: color-mix(in srgb, var(--qs-accent) 12%, transparent);
+    /* v3.0.10：徽标 / 危险色令牌（浅色这套）—— 以前 .cell .ck.open|.ck.hot、
+     * .ico.qs-dead、.qs-gdel 各自写死十六进制，和设置页 / theme.css 的
+     * --tag-open-* / --tag-hot-* / --danger 靠「撞色」同步；现在收成 --qs-* 一份，
+     * 深色变体在 .stage.qs-dark 里对比覆盖。 */
+    --qs-tag-open-fg: #0E8A6D;
+    --qs-tag-open-bg: rgba(14, 138, 109, .15);
+    --qs-tag-hot-fg: #B45309;
+    --qs-tag-hot-bg: rgba(217, 119, 6, .16);
+    --qs-danger: #E5484D;
 }
 
 .stage.qs-dark {
@@ -106,6 +115,11 @@ gba(14,116,144,.10) 那个旧品牌青色的写死回退，和蓝色强调色不
     --qs-tip: #949AA6;
     --qs-accent: #6FA1FF;
     --qs-accent-soft: color-mix(in srgb, var(--qs-accent) 16%, transparent);
+    --qs-tag-open-fg: #3ECFA5;
+    --qs-tag-open-bg: rgba(62, 207, 165, .16);
+    --qs-tag-hot-fg: #FBBF24;
+    --qs-tag-hot-bg: rgba(251, 191, 36, .18);
+    --qs-danger: #FF6B5E;
 }
 
 /* ---------------------------- 浮层投影 ----------------------------
@@ -826,7 +840,7 @@ transition: background-color .14s ease, opacity .22s ease;
     font-size: 10px;
     font-weight: 700;
     line-height: 1;
-    color: #E5484D;
+    color: var(--qs-danger);
     pointer-events: none;
 }
 
@@ -1476,20 +1490,12 @@ transition: background-color .14s ease, opacity .22s ease;
     pointer-events: none;
 }
 .cell .ck.open {
-    color: #0E8A6D;
-    background: rgba(14, 138, 109, .15);
-}
-.stage.qs-dark .cell .ck.open {
-    color: #3ECFA5;
-    background: rgba(62, 207, 165, .16);
+    color: var(--qs-tag-open-fg);
+    background: var(--qs-tag-open-bg);
 }
 .cell .ck.hot {
-    color: #B45309;
-    background: rgba(217, 119, 6, .16);
-}
-.stage.qs-dark .cell .ck.hot {
-    color: #FBBF24;
-    background: rgba(251, 191, 36, .18);
+    color: var(--qs-tag-hot-fg);
+    background: var(--qs-tag-hot-bg);
 }
 
 .cell:hover { background-color: var(--qs-hover); border-color: var(--qs-border); }
@@ -2783,7 +2789,7 @@ transition: background-color .14s ease, opacity .22s ease;
     align-items: center;
     justify-content: center;
     border-radius: 50%;
-    background: #DC2626;
+    background: color-mix(in srgb, var(--qs-danger) 88%, #000);
     color: #fff;
     font-size: 12px;
     line-height: 1;
@@ -2797,7 +2803,7 @@ transition: background-color .14s ease, opacity .22s ease;
 }
 
 .bar.qs-grid .qs-gdel:hover {
-    background: #B91C1C;
+    background: color-mix(in srgb, var(--qs-danger) 76%, #000);
     transform: scale(1.08);
 }
 

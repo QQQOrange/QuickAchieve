@@ -626,10 +626,18 @@ fn current_theme() -> Value {
      * 落回系统偏好，不会硬猜。 */
     let mut out = None;
     if crate::autotheme::needs_detection(&theme) {
-        if let Some(dark) = crate::autotheme::detect_cached() {
+        /* v3.0.10：弹出路径上**只读缓存，不抓屏**。
+         *
+         * 以前这里直接 `detect_cached()`：3 秒 TTL 一过，每次弹出都要在主线程
+         * 抓 3~5 帧（帧间隔 30~55ms，最坏 ~200ms）。现在缓存未命中就先用系统
+         * 偏好显示，同时后台线程去判定；判出来后作废记忆、补发 `qs://theme`
+         * 把横条换到正确的明暗（和设置页改主题走同一条补发路径）。
+         * 1.5 秒冷却 + 在途去重（见 `warm_autotheme_async`）避免视频画面
+         * 判不出来时反复触发抓屏。 */
+        if let Some(dark) = crate::autotheme::cached_for_foreground() {
             out = Some(dark);
         } else {
-            win::log("autotheme: 判不出来（画面在动/灰区）—— 落回系统偏好");
+            warm_autotheme_async();
         }
     }
     // 显式的亮/暗不需要读系统偏好；只有「跟随系统」或自动取色兜底才查。
@@ -680,6 +688,57 @@ fn theme_memo_set(dark: bool) {
     THEME_MEMO_AT.store(u64::MAX, Ordering::Relaxed);
     THEME_MEMO_DARK.store(dark, Ordering::Relaxed);
     THEME_MEMO_AT.store(mono_ms(), Ordering::Relaxed);
+}
+
+/// 自动取色后台判定的最近一次发起时间（`u64::MAX` = 从未发起）。
+///
+/// 判不出来的画面（视频/动画/灰区）不进 `autotheme` 缓存，如果每次弹出都起
+/// 一个后台线程抓 3~5 帧，视频页面上就会一直烧 CPU。所以两次发起之间至少
+/// 隔 1.5 秒（`AUTOTHEME_WARM_COOLDOWN_MS`）。
+static AUTOTHEME_WARM_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// 是否已有一次后台判定在跑（在途去重）。
+static AUTOTHEME_WARMING: AtomicBool = AtomicBool::new(false);
+const AUTOTHEME_WARM_COOLDOWN_MS: u64 = 1_500;
+
+/// 纯逻辑：距离上次发起是否已经过了冷却期（也能单测）。
+fn autotheme_warm_allowed(last: u64, now: u64, cooldown: u64) -> bool {
+    last == u64::MAX || now < last || now - last >= cooldown
+}
+
+/// 「跟随页面」的明暗判定放到后台线程做（v3.0.10）。
+///
+/// 弹出路径（`current_theme`）不再抓屏；这里负责在缓存未命中时补一次判定。
+/// 判定成功就作废 800ms 的记忆并把新主题补发给横条 —— 横条可能先按系统偏好
+/// 画了一瞬间，最多约 100ms 后就被纠正成页面实际的明暗。
+fn warm_autotheme_async() {
+    let now = mono_ms();
+    if !autotheme_warm_allowed(
+        AUTOTHEME_WARM_AT.load(Ordering::Relaxed),
+        now,
+        AUTOTHEME_WARM_COOLDOWN_MS,
+    ) {
+        return;
+    }
+    if AUTOTHEME_WARMING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    AUTOTHEME_WARM_AT.store(now, Ordering::Relaxed);
+    win::log("autotheme: 弹出路径无新鲜判定，先按系统偏好显示并后台判定");
+    let spawned = std::thread::Builder::new()
+        .name("qs-autotheme".into())
+        .spawn(|| {
+            let got = crate::autotheme::detect_cached();
+            AUTOTHEME_WARMING.store(false, Ordering::SeqCst);
+            if got.is_some() {
+                theme_memo_invalidate();
+                reemit_theme_to_bar();
+            } else {
+                win::log("autotheme: 判不出来（画面在动/灰区）—— 落回系统偏好");
+            }
+        });
+    if spawned.is_err() {
+        AUTOTHEME_WARMING.store(false, Ordering::SeqCst);
+    }
 }
 
 /* ================================================================== */
@@ -4175,6 +4234,35 @@ fn set_fav_pinned(on: bool) {
 /// 本进程**编译进去**的版本 —— "我现在跑的是哪一版"。
 const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 从「被改名的回退副本」文件名里取回原 exe 名：
+/// `QuickAchieve.exe.old-3.0.8` → `Some("QuickAchieve.exe")`。
+///
+/// 只认 `.old` 后缀且前缀必须以 `.exe` 结尾，避免把随便带 `.old` 的名字改坏。
+fn old_backup_original_name(name: &str) -> Option<&str> {
+    let (orig, _) = name.split_once(".old")?;
+    if orig.is_empty() || !orig.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    Some(orig)
+}
+
+/// binwatch 该去探哪个路径上的版本：当前 exe 若带 `.old` 回退后缀，优先探同目录
+/// 原名的 exe（部署换新后真正生效的那份）；不存在再退回自己。见 `binwatch_tick`。
+fn binwatch_probe_path(exe: &std::path::Path) -> std::path::PathBuf {
+    let Some(name) = exe.file_name().and_then(|s| s.to_str()) else {
+        return exe.to_path_buf();
+    };
+    let Some(orig) = old_backup_original_name(name) else {
+        return exe.to_path_buf();
+    };
+    let alt = exe.with_file_name(orig);
+    if alt.is_file() {
+        alt
+    } else {
+        exe.to_path_buf()
+    }
+}
+
 /// 磁盘上的 exe 换人了就自动交班重启。
 ///
 /// # 为什么必须有（v2.23.10）
@@ -4193,7 +4281,22 @@ const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
 fn binwatch_tick() -> bool {
     // 返回 true = 已经发起交班（调用方应结束线程）
     let Ok(exe) = std::env::current_exe() else { return false; };
-    let Some(v) = win::exe_file_version(&exe) else { return false; };
+    /* v3.0.10：部署时旧 exe 被改名成 `QuickAchieve.exe.old-3.0.8`，新 exe 放在
+     * 原路径。如果 `current_exe()` 仍指向改名后的旧文件，直接读它会读到
+     * 自己这一版的版本号 → 永远"版本一致"→ 永远不交班（v3.0.9 部署时实际
+     * 踩到了：文件早换成了 3.0.9，旧进程却一直没触发 binwatch）。
+     * 所以名字带 `.old` 时优先探原路径的 exe。 */
+    let probe = binwatch_probe_path(&exe);
+    let Some(v) = win::exe_file_version(&probe) else {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::SeqCst) {
+            win::log(&format!(
+                "binwatch: 读不到磁盘 exe 版本（{}）—— 跳过本轮",
+                probe.display()
+            ));
+        }
+        return false;
+    };
     let disk = format!("{}.{}.{}", v.0, v.1, v.2);
     if disk == RUNTIME_VERSION {
         return false;
@@ -15967,6 +16070,37 @@ mod tests {
         assert!(!theme_memo_fresh(1000, 1800, TTL), "正好到期必须重算");
         // 时钟回绕（now < at）：只能判过期，不能靠减法下溢算出个巨大值
         assert!(!theme_memo_fresh(5000, 0, TTL), "回绕一律当过期");
+    }
+
+    /// v3.0.10：自动取色后台判定的冷却边界。
+    ///
+    /// 判不出来的画面（视频页）不进缓存，没有冷却就会每次弹出都起一个线程
+    /// 抓 3~5 帧 —— 这里把「从未发起 / 冷却内 / 正好到期 / 时钟回绕」都钉住。
+    #[test]
+    fn 自动取色后台判定有冷却期() {
+        const CD: u64 = 1_500;
+        assert!(autotheme_warm_allowed(u64::MAX, 0, CD), "从未发起过要允许");
+        assert!(autotheme_warm_allowed(u64::MAX, 99_999, CD), "从未发起过要允许");
+        assert!(!autotheme_warm_allowed(1000, 1000, CD), "刚发起要拦");
+        assert!(!autotheme_warm_allowed(1000, 2499, CD), "差 1ms 到期仍要拦");
+        assert!(autotheme_warm_allowed(1000, 2500, CD), "正好到期放行");
+        assert!(autotheme_warm_allowed(5000, 0, CD), "时钟回绕不要永久锁死");
+    }
+
+    /// v3.0.10：binwatch 对「回退改名后的路径」的还原规则。
+    #[test]
+    fn 回退副本名能还原回原exe名() {
+        assert_eq!(
+            old_backup_original_name("QuickAchieve.exe.old-3.0.8"),
+            Some("QuickAchieve.exe")
+        );
+        assert_eq!(
+            old_backup_original_name("QuickAchieve.exe.old"),
+            Some("QuickAchieve.exe")
+        );
+        assert_eq!(old_backup_original_name("其他.old.exe"), None, "前缀不是 .exe 不认");
+        assert_eq!(old_backup_original_name(".old-1"), None, "空前缀不认");
+        assert_eq!(old_backup_original_name("QuickAchieve.exe"), None, "正常名不动");
     }
 
     /// 标点全角/半角互转：**引号必须成对**，不能一对一查表。

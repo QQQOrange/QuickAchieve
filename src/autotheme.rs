@@ -101,11 +101,13 @@ struct Cached {
 
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
-/// 带缓存的 [`detect`]：同一前台窗口 3 秒内只判定一次。
+/// 只查缓存：当前前台窗口已有 3 秒内的判定就返回结果，**绝不抓屏**。
 ///
-/// 只缓存“判出来了”的结果；判不出来（视频/灰区）不缓存 —— 那种情况本来就
-/// 该按当时的画面重新看，缓存 None 会把静态 UI 也一起误判。
-pub fn detect_cached() -> Option<bool> {
+/// v3.0.10：给弹出路径（`main.rs::current_theme`）同步用。缓存命中零延迟；
+/// 未命中返回 `None`，调用方按系统偏好先画出来，再把真正的 3~5 帧抓屏判定
+/// 丢到后台线程（`detect_cached`），判出来后补发 `qs://theme` —— 弹出路径上
+/// 不再有 `detect()` 的 30~55ms 帧间隔 + 多次抓屏（最坏 ~200ms 主线程占用）。
+pub fn cached_for_foreground() -> Option<bool> {
     let hwnd = win::foreground_window().0 as isize;
     if let Ok(g) = CACHE.lock() {
         if let Some(c) = g.as_ref() {
@@ -115,6 +117,18 @@ pub fn detect_cached() -> Option<bool> {
             }
         }
     }
+    None
+}
+
+/// 带缓存的 [`detect`]：同一前台窗口 3 秒内只判定一次。
+///
+/// 只缓存“判出来了”的结果；判不出来（视频/灰区）不缓存 —— 那种情况本来就
+/// 该按当时的画面重新看，缓存 None 会把静态 UI 也一起误判。
+pub fn detect_cached() -> Option<bool> {
+    if let Some(dark) = cached_for_foreground() {
+        return Some(dark);
+    }
+    let hwnd = win::foreground_window().0 as isize;
     let out = detect();
     if let Some(dark) = out {
         if let Ok(mut g) = CACHE.lock() {
