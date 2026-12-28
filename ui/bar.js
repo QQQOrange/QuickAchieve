@@ -14,18 +14,20 @@ window.addEventListener('error', (e) => {
     try { invoke('log_msg', { msg: `JS ERROR: ${e.message} @${e.lineno}:${e.colno}` }); } catch (_) {}
 });
 window.addEventListener('unhandledrejection', (e) => {
+    const msg = (e.reason && e.reason.message) || String(e.reason || '');
     try {
-        invoke('log_msg', { msg: `JS UNHANDLED: ${(e.reason && e.reason.message) || e.reason}` });
-    } catch (_) {}
+        invoke('log_msg', { msg: `JS UNHANDLED: ${msg}` });
+    } catch (_) { }
+    /* v3.0.9：原来这里只写日志，界面毫无反馈（用户看到的还是"点了没反应"）。
+     * 和设置页的 unhandledrejection 对齐：写日志之外，横条上给一条可见提示。 */
+    try {
+        if (typeof showBarTip === 'function') showBarTip('操作失败：' + msg.slice(0, 40));
+    } catch (_) { }
 });
 
 /* 这几个引擎的图标是纯黑剪影，深色底上要反白 */
 const MONO_BRAND = new Set(['Twitter', 'GitHub', 'Threads', '维基百科']);
 
-const LETTER_COLORS = [
-    '#4E6EF2', '#E8500F', '#0FA36B', '#B0182A', '#7A5AF8',
-    '#0E7C86', '#C2410C', '#2563EB', '#9333EA', '#0F766E'
-];
 
 const $ = (id) => document.getElementById(id);
 
@@ -110,9 +112,8 @@ let menuOwner = null;      // 右键菜单作用对象
 /* ------------------------------------------------------------------ */
 
 function hashColor(name) {
-    let h = 0;
-    for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
-    return LETTER_COLORS[Math.abs(h) % LETTER_COLORS.length];
+    // v3.0.9：调色板/算法唯一来源在 shared.js（见 qsHashColor）
+    return window.qsHashColor(name);
 }
 
 function firstGlyph(name) {
@@ -6869,6 +6870,36 @@ listen('qs://fav-pinned', (ev) => {
     barEl.classList.toggle('ghost', favPinned);
     /* v2.23.131：画布删了，这里不再需要同步玻璃层。 */
 });
+
+/* ------------------------------------------------------------------ */
+/* 自有窗口里也能按网格快捷键（v3.0.9）                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 低级键盘钩子收不到"发往本进程窗口"的按键（实测说明见 `ui/settings.js` 同款注释、
+ * 以及 Rust 侧 `grid_trigger_from_ui` 的文档）。横条/网格页（本页）一旦在前台 ——
+ * 刚启动时 WebView2 会把前台记到横条窗口头上（见 main.rs setup 里"归还前台"那段
+ * 日志）、或者用户刚点过横条 —— 钩子这条路就听不见快捷键了。
+ * 所以本页也像设置页一样自己接住快捷键，再调 `grid_trigger_from_ui` 转发给后端：
+ *   · 光标在输入框 / 文本域 / 可编辑区域里时不拦（那里 Ctrl+C 该是复制）；
+ *   · 严格匹配配置里的 `gridHotkey`（默认 ctrl+shift+g）；
+ *   · 长按重复 / 输入法上屏（isComposing / keyCode 229）忽略。
+ */
+function gridHotkeyMatches(e, spec) {
+    /* v3.0.9：和设置页、Rust `win::parse_hotkey` 共用同一份匹配规则
+     * （别名 / 小键盘 / IME 的那几条在 shared.js 的 qsHotkeyMatches 里）。 */
+    return window.qsHotkeyMatches(e, spec);
+}
+/* 用捕获阶段：万一某个子控件在 keydown 里 stopPropagation，也照样能接住。 */
+document.addEventListener('keydown', (e) => {
+    if (e.repeat || e.isComposing || e.keyCode === 229) return;
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    const spec = (CONF && CONF.gridHotkey) || 'ctrl+shift+g';
+    if (!gridHotkeyMatches(e, spec)) return;
+    e.preventDefault();
+    invoke('grid_trigger_from_ui').catch(() => { });
+}, true);
 
 /* ------------------------------------------------------------------ */
 /* 启动                                                                */

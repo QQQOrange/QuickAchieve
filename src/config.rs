@@ -6245,33 +6245,62 @@ pub fn mime_of(file: &str) -> &'static str {
     }
 }
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+pub(crate) const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// 把 `data` 的 base64 直接追加进 `out`（只追加 ASCII 字节）。
+///
+/// 供「前缀 + base64」的调用方（data URL 等）一次分配直接拼好，省掉先产出一份
+/// 完整 base64 字符串再复制进结果的那份临时内存。
+pub fn push_base64(data: &[u8], out: &mut Vec<u8>) {
+    // 3 字节 → 4 个 ASCII 字符直接按字节写进 Vec，省掉逐字符 `push(char)`
+    // 的 UTF-8 编码与容量检查。OCR 一次识别会对同一张图做多轮 base64，
+    // 这里是最常走的热路径之一。
+    let (chunks, rem) = data.as_chunks::<3>();
+    out.reserve(chunks.len() * 4 + if rem.is_empty() { 0 } else { 4 });
+    for c in chunks {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32;
+        out.extend_from_slice(&[
+            B64[((n >> 18) & 63) as usize],
+            B64[((n >> 12) & 63) as usize],
+            B64[((n >> 6) & 63) as usize],
+            B64[(n & 63) as usize],
+        ]);
+    }
+    if rem.len() == 1 {
+        let n = (rem[0] as u32) << 16;
+        out.extend_from_slice(&[
+            B64[((n >> 18) & 63) as usize],
+            B64[((n >> 12) & 63) as usize],
+            b'=',
+            b'=',
+        ]);
+    } else if rem.len() == 2 {
+        let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+        out.extend_from_slice(&[
+            B64[((n >> 18) & 63) as usize],
+            B64[((n >> 12) & 63) as usize],
+            B64[((n >> 6) & 63) as usize],
+            b'=',
+        ]);
+    }
+}
 
 pub fn base64(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64[((n >> 18) & 63) as usize] as char);
-        out.push(B64[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            B64[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    push_base64(data, &mut out);
+    // SAFETY：上面只写入 B64 里的大写/小写字母、数字、`+`、`/` 和 `=`，全是 ASCII。
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub fn data_url(file: &str, bytes: &[u8]) -> String {
-    format!("data:{};base64,{}", mime_of(file), base64(bytes))
+    let mime = mime_of(file);
+    let mut out = Vec::with_capacity(22 + mime.len() + bytes.len().div_ceil(3) * 4);
+    out.extend_from_slice(b"data:");
+    out.extend_from_slice(mime.as_bytes());
+    out.extend_from_slice(b";base64,");
+    push_base64(bytes, &mut out);
+    // SAFETY：前缀与 base64 输出全是 ASCII。
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub fn base64_decode(s: &str) -> Vec<u8> {

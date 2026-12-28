@@ -47,11 +47,8 @@ function toast(msg) {
 }
 
 function hashColor(name) {
-    const P = ['#4E6EF2', '#E8500F', '#0FA36B', '#B0182A', '#7A5AF8',
-        '#0E7C86', '#C2410C', '#2563EB', '#9333EA', '#0F766E'];
-    let h = 0;
-    for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
-    return P[Math.abs(h) % P.length];
+    // v3.0.9：调色板/算法唯一来源在 shared.js（见 qsHashColor）
+    return window.qsHashColor(name);
 }
 
 /* 未处理的 Promise 拒绝统一兜底。
@@ -8161,7 +8158,7 @@ async function renderOcrDep(force) {
         // 检测本身失败（后端异常）：不装成「环境有问题」——那是另一回事，
         // 用户能做的只有重试。
         box.innerHTML = `<div class="dep-banner miss"><b>检测没跑起来</b></div>
-            <div class="dep-line"><i>原因</i>${String(e).slice(0, 200)}</div>
+            <div class="dep-line"><i>原因</i>${aiEsc(String(e).slice(0, 200))}</div>
             <div class="dep-acts"><button type="button" class="dep-btn" data-act="recheck">重试</button></div>`;
     }
     depBusy = false;
@@ -12103,26 +12100,14 @@ const MODEL_NAMES = new Map();
  *   · 长按重复（e.repeat）忽略，避免连弹。
  */
 function hotkeyMatches(e, spec) {
-    const parts = String(spec || '').toLowerCase().split('+').map((x) => x.trim()).filter(Boolean);
-    if (!parts.length) return false;
-    const key = parts[parts.length - 1];
-    const wantCtrl = parts.includes('ctrl') || parts.includes('control');
-    const wantAlt = parts.includes('alt');
-    const wantShift = parts.includes('shift');
-    const wantWin = parts.includes('win') || parts.includes('meta');
-    if (!!e.ctrlKey !== wantCtrl) return false;
-    if (!!e.altKey !== wantAlt) return false;
-    if (!!e.shiftKey !== wantShift) return false;
-    if (!!e.metaKey !== wantWin) return false;
-    let k = String(e.key || '').toLowerCase();
-    if (k === ' ') k = 'space';
-    if (k === 'escape') k = 'esc';
-    if (k === 'delete') k = 'del';
-    return k === key;
+    /* v3.0.9：和横条页、Rust `win::parse_hotkey` 共用同一份匹配规则
+     * （别名 / 小键盘 / F1~F24 的归一在 shared.js 的 qsHotkeyMatches 里）。 */
+    return window.qsHotkeyMatches(e, spec);
 }
 
 document.addEventListener('keydown', (e) => {
-    if (e.repeat) return;
+    // 长按重复 / 输入法上屏（keyCode 229）不算——与横条页那条监听口径一致
+    if (e.repeat || e.isComposing || e.keyCode === 229) return;
     const t = e.target;
     const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
     if (typing) return;

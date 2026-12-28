@@ -141,11 +141,9 @@ window.qsAppIconNode = function (sentinel) {
     const span = document.createElement('span');
     span.className = 'letter';
     span.textContent = (nm.match(/[A-Za-z0-9\u4e00-\u9fa5]/) || ['软'])[0].toUpperCase();
-    const P = ['#4E6EF2', '#E8500F', '#0FA36B', '#B0182A', '#7A5AF8',
-        '#0E7C86', '#C2410C', '#2563EB', '#9333EA', '#0F766E'];
-    let h = 0;
-    for (let i = 0; i < nm.length; i++) h = (h * 31 + nm.charCodeAt(i)) | 0;
-    span.style.setProperty('--lt-color', P[Math.abs(h) % P.length]);
+    /* v3.0.9：调色板与取色算法收到本文件的一份 `qsHashColor` 里
+     * （以前 bar.js / settings.js / 这里各抄一份 10 色调色板）。 */
+    span.style.setProperty('--lt-color', window.qsHashColor(nm));
     return span;
 };
 
@@ -2125,4 +2123,107 @@ window.qsLooksLikePath = function (text) {
      *   而测试环境的 event.listen 是单监听槽 —— 这里再挂一个会把页面
      *   自己的监听顶掉（表现：翻译 DOM 不随配置重建）。首帧定色已经够用；
      *   页面若需要在配置变更时改主题，调 window.qsApplyPageTheme(c.theme)。 */
+})();
+
+
+/* ==========================================================================
+ * 字母徽标配色 + 热键匹配（v3.0.9：单一来源）
+ *
+ * 以前 `hashColor` 在 bar.js / settings.js / 本文件各写一份（同一份 10 色
+ * 调色板 + 同一个哈希算法），"热键是否命中"在 settings.js 与 bar.js 也各
+ * 写了一份 —— 更早的时候两份对不上：bar.js 那份有输入法 / 长按重复防护，
+ * settings.js 那份没有；而两边又都和 Rust `win::parse_hotkey` 的词表
+ * （spc / bs / pgup / pgdn / num0~9 / F1~F24 …）不一致，用户把快捷键设成
+ * `alt+spc` 这类别名时，钩子认得、页面里的那条路却认不得。
+ *
+ * 现在统一放在这里：`qsHotkeyMatches(e, spec)` 的归一规则逐条对齐
+ * `parse_hotkey` + `parse_main_key`，页面只管调它。
+ * ========================================================================== */
+(function () {
+    /** 字母徽标调色板（浅色 / 深色底上都可读的 10 色）。 */
+    var PALETTE = ['#4E6EF2', '#E8500F', '#0FA36B', '#B0182A', '#7A5AF8',
+        '#0E7C86', '#C2410C', '#2563EB', '#9333EA', '#0F766E'];
+    window.QS_LETTER_PALETTE = PALETTE;
+    /** 名字 → 徽标颜色（同一名字永远同一色）。 */
+    window.qsHashColor = function (name) {
+        var nm = String(name == null ? '' : name);
+        var h = 0;
+        for (var i = 0; i < nm.length; i++) h = (h * 31 + nm.charCodeAt(i)) | 0;
+        return PALETTE[Math.abs(h) % PALETTE.length];
+    };
+
+    /* 配置写法 / 浏览器 KeyboardEvent.key / code 都归一到同一个规范名。
+     * 与 Rust `win.rs::parse_hotkey` + `parse_main_key` 的别名表一一对应。 */
+    function canon(s) {
+        switch (s) {
+            case 'ctrl': case 'control': return 'ctrl';
+            case 'alt': case 'menu': return 'alt';
+            case 'shift': return 'shift';
+            case 'win': case 'windows': case 'super': case 'meta': case 'cmd':
+            case 'lwin': case 'rwin': return 'win';
+            case ' ': case 'space': case 'spacebar': case 'spc': return 'space';
+            case 'esc': case 'escape': return 'esc';
+            case 'del': case 'delete': return 'delete';
+            case 'enter': case 'return': return 'enter';
+            case 'ins': case 'insert': return 'insert';
+            case 'pgup': case 'pageup': return 'pgup';
+            case 'pgdn': case 'pgdown': case 'pagedown': return 'pgdn';
+            case 'up': case 'arrowup': return 'up';
+            case 'down': case 'arrowdown': return 'down';
+            case 'left': case 'arrowleft': return 'left';
+            case 'right': case 'arrowright': return 'right';
+            case 'prtsc': case 'prtscr': case 'printscreen': case 'snapshot': return 'prtsc';
+            case 'pause': case 'break': return 'pause';
+            case 'apps': case 'contextmenu': return 'apps';
+            case 'capslock': return 'capslock';
+            case 'backspace': case 'bs': return 'backspace';
+            case 'tab': return 'tab';
+            case 'comma': return ',';
+            case 'period': case 'dot': return '.';
+            case 'slash': return '/';
+            case 'semicolon': return ';';
+            case 'quote': case 'apostrophe': return "'";
+            case 'backslash': return '\\';
+            case 'minus': return '-';
+            case 'equal': case 'plus': return '=';
+            case 'backtick': return '`';
+            default: return s;
+        }
+    }
+
+    /** 事件的主键 → 规范名（小写）。 */
+    var MODS = { ctrl: 1, control: 1, alt: 1, menu: 1, shift: 1, win: 1, windows: 1, super: 1, meta: 1, cmd: 1, lwin: 1, rwin: 1 };
+    function isModifier(tok) { return !!MODS[tok]; }
+
+    window.qsHotkeyMatches = function (e, spec) {
+        if (!e || !spec) return false;
+        var raw = String(spec).toLowerCase().split('+');
+        var wantCtrl = false, wantAlt = false, wantShift = false, wantWin = false;
+        var keyTok = '';
+        for (var i = 0; i < raw.length; i++) {
+            var p = raw[i].trim();
+            if (!p) continue;                 // 手滑多打的加号：和 Rust 一样容错
+            if (p === 'ctrl' || p === 'control') wantCtrl = true;
+            else if (p === 'alt' || p === 'menu') wantAlt = true;
+            else if (p === 'shift') wantShift = true;
+            else if (p === 'win' || p === 'windows' || p === 'super' || p === 'meta' || p === 'cmd' || p === 'lwin' || p === 'rwin') wantWin = true;
+            else if (keyTok) return false;    // 只能有一个主键
+            else keyTok = p;
+        }
+        if (!keyTok) return false;
+        if (!!e.ctrlKey !== wantCtrl) return false;
+        if (!!e.altKey !== wantAlt) return false;
+        if (!!e.shiftKey !== wantShift) return false;
+        if (!!e.metaKey !== wantWin) return false;
+
+        var code = String(e.code || '').toLowerCase();
+        var k = String(e.key || '').toLowerCase();
+        var got;
+        if (/^numpad[0-9]$/.test(code)) got = 'num' + code.slice(6);   // 小键盘数字（e.key 与主键盘相同）
+        else if (/^[a-z0-9]$/.test(k)) got = k;
+        else if (/^digit[0-9]$/.test(code)) got = code.slice(5);       // Shift+数字 时 e.key 变成符号
+        else if (/^key[a-z]$/.test(code)) got = code.slice(3);
+        else got = canon(k || code);
+        return canon(keyTok) === got;
+    };
 })();

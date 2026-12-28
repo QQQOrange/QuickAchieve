@@ -292,8 +292,13 @@ fn update_pending() -> serde_json::Value {
 /// reject，前端直接摆到状态行）。
 ///
 /// ⚠ 日志里只写结果，**不写令牌**（凭据不进日志）。
+/* v3.0.9：改成 `async` —— 内部 `update::verify_token` 是同步 `ureq` 请求，
+ * 最长 15 秒（`update::agent()` 的 timeout）。同步命令跑在主线程上，这 15 秒
+ * 里界面完全冻住（就是 v2.23.13 修过的那类问题，只是当时漏了这条）。
+ * `async` 命令会被 `run_ipc` 丢到工作线程，主线程立刻返回，验证结果通过
+ * Promise 回给前端。 */
 #[crate::t::command]
-fn verify_github_token(token: String) -> Result<update::TokenCheck, String> {
+async fn verify_github_token(token: String) -> Result<update::TokenCheck, String> {
     match update::verify_token(&token) {
         Ok(info) => {
             win::log(&format!(
@@ -320,8 +325,10 @@ fn verify_github_token(token: String) -> Result<update::TokenCheck, String> {
 /// 返回 `{ok, authed, limit, remaining, used, reset}`。
 /// 失败时 `{ok:false, error}` —— 前端据此把这一行藏起来（离线时不该留一句
 /// 可能过期的数字在那儿）。
+/* v3.0.9：同上 —— 设置页一打开就调它，同步 `ureq` 最长 15 秒会冻住界面；
+ * 改成 async 让它在工作线程里跑（前端已有 60s 节流，不会打爆）。 */
 #[crate::t::command]
-fn github_rate_state() -> serde_json::Value {
+async fn github_rate_state() -> serde_json::Value {
     match update::rate_state() {
         Ok(s) => {
             /* 只记数字，不记令牌 —— 这一行每次设置页打开都会打，日志不能带凭据。 */
@@ -465,8 +472,17 @@ async fn update_install() {
 ///
 /// 带上 `QS_TAKEOVER=1` 之后，新进程会**等老进程释放互斥体**再继续
 /// （见 `win::already_running` 的说明），这才是一次正确的交班。
+/* v3.0.9：改成 `async` —— 实现里为「退出前云同步」会在主线程上
+ * `rx.recv_timeout(6s)`，最坏冻住界面 6 秒。搬到工作线程后，等待只影响
+ * 这一个后台线程；`app().exit()` 自身是线程安全的（投递 HostEvent::Exit
+ * 并叫醒主循环）。 */
 #[crate::t::command]
-pub(crate) fn update_restart() {
+pub(crate) async fn update_restart() {
+    update_restart_impl()
+}
+
+/// 真正的重启逻辑。命令壳（async）与 `binwatch` 的自动交班共用这一份。
+pub(crate) fn update_restart_impl() {
     match std::env::current_exe() {
         Ok(exe) => {
             win::log(&format!("update: 重启到 {}", exe.display()));
@@ -571,45 +587,53 @@ fn import_config(app: AppHandle) {
             win::log("import_config: cancelled");
             return;
         };
-        let toast = |s: &str| {
-            let _ = APP.get().map(|a| a.emit_to("settings", "qs://toast", s.to_string()));
-        };
-        // 体积上限：**读之前**就看大小。选错文件（视频/镜像当备份选进来）时
-        // 等 read_to_string 把它整个拖进内存再拒绝就晚了 —— 轻则卡住几秒，
-        // 重则直接 OOM。收藏夹塞满压缩图也就几 MB，32MB 对正常备份绰绰有余。
-        match std::fs::metadata(&p) {
-            Ok(m) if m.len() > MAX_BACKUP_BYTES => {
-                win::log(&format!(
-                    "import_config: {} 有 {:.1}MB，超过上限，拒绝",
-                    p.display(),
-                    m.len() as f64 / 1048576.0
-                ));
-                toast("备份文件超过 32MB，确认选对文件了吗");
-                return;
-            }
-            _ => {}
-        }
-        let text = match std::fs::read_to_string(&p) {
-            Ok(t) => t,
-            Err(e) => {
-                win::log(&format!("import_config read failed: {e}"));
-                toast("文件读不出来");
-                return;
-            }
-        };
-        // 先留一手：这份备份要整份覆盖当前配置
-        stash_before_restore(&format!("导入 {}", p.display()));
-        match restore_from_text(&text) {
-            Ok(note) => {
-                win::log("import_config done");
-                toast(&format!("配置已载入{note}"));
-            }
-            Err(e) => {
-                win::log(&format!("import_config failed: {e}"));
-                toast(&e);
-            }
-        }
+        /* v3.0.9：对话框选完文件之后，**读盘 + 恢复全部挪到后台线程**。
+         * 以前这一整段（metadata + read_to_string 最多 32MB + Argon2id 解密
+         * + 写盘 + 自启项 + broadcast）都跑在主线程上 —— 挑一份大备份就是
+         * 肉眼可见的整窗冻住。rfd 对话框必须在主线程，剩下的不必。 */
+        std::thread::spawn(move || import_config_from_path(p));
     });
+}
+
+fn import_config_from_path(p: std::path::PathBuf) {
+    let toast = |s: &str| {
+        let _ = APP.get().map(|a| a.emit_to("settings", "qs://toast", s.to_string()));
+    };
+    // 体积上限：**读之前**就看大小。选错文件（视频/镜像当备份选进来）时
+    // 等 read_to_string 把它整个拖进内存再拒绝就晚了 —— 轻则卡住几秒，
+    // 重则直接 OOM。收藏夹塞满压缩图也就几 MB，32MB 对正常备份绰绰有余。
+    match std::fs::metadata(&p) {
+        Ok(m) if m.len() > MAX_BACKUP_BYTES => {
+            win::log(&format!(
+                "import_config: {} 有 {:.1}MB，超过上限，拒绝",
+                p.display(),
+                m.len() as f64 / 1048576.0
+            ));
+            toast("备份文件超过 32MB，确认选对文件了吗");
+            return;
+        }
+        _ => {}
+    }
+    let text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) => {
+            win::log(&format!("import_config read failed: {e}"));
+            toast("文件读不出来");
+            return;
+        }
+    };
+    // 先留一手：这份备份要整份覆盖当前配置
+    stash_before_restore(&format!("导入 {}", p.display()));
+    match restore_from_text(&text) {
+        Ok(note) => {
+            win::log("import_config done");
+            toast(&format!("配置已载入{note}"));
+        }
+        Err(e) => {
+            win::log(&format!("import_config failed: {e}"));
+            toast(&e);
+        }
+    }
 }
 
 /// 抓取前台程序名：调用方点完按钮后有 5 秒时间切到目标软件。

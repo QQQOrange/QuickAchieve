@@ -53,7 +53,24 @@ pub(crate) fn ocr_creds_view(cfg: &config::Config) -> Value {
 
 
 pub(crate) fn config_view_of(cfg: &config::Config) -> Value {
+    build_view(cfg, true)
+}
+
+/// v3.0.9：**轻量视图** —— 结果与 `drop_heavy(redact(config_view_of(cfg)))`
+/// 等价，但**不做** icons 目录扫描 / dataURL 克隆（那是最贵的一步：最多
+/// 256 张图、6 MB base64）。给"其余窗口"用：广播时如果开着的窗口里既没有
+/// 设置页也没有横条，直接走这条路，省掉整趟图标扫描。
+pub(crate) fn config_view_lite(cfg: &config::Config) -> Value {
+    let mut v = build_view(cfg, false);
+    mask_credentials(&mut v);
+    drop_heavy(&mut v);
+    v
+}
+
+fn build_view(cfg: &config::Config, heavy: bool) -> Value {
     let mut ov = Map::new();
+    // `overrideIcons` 是用户显式配的少量图（且走 mtime 缓存），轻量视图也保留
+    // —— 与 `drop_heavy` 的口径一致（它只清 `dirIcons` / `favorites`）。
     for (name, file) in cfg.overrides.iter() {
         if let Some(url) = crate::icon_data_url_cached(&config::icons_dir().join(file), file) {
             ov.insert(name.clone(), Value::String(url));
@@ -65,24 +82,27 @@ pub(crate) fn config_view_of(cfg: &config::Config) -> Value {
     // iconFile > 字母徽标。已被 overrides 引用的文件跳过（它已经在 ov 里，
     // 再进 dirIcons 只会让同一份图在两条通道里各出现一次）。
     let mut di: Map<String, Value> = Map::new();
-    let claimed: std::collections::HashSet<String> = cfg.overrides.values().cloned().collect();
-    let mut dir_bytes: usize = 0;
-    for (stem, path) in config::dir_icon_defaults() {
-        if di.len() >= 256 || dir_bytes >= 6 * 1024 * 1024 {
-            break; // 防呆：icons 目录被谁当下载目录使，也不能把配置广播撑爆
-        }
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
-            continue;
-        };
-        if claimed.contains(&fname) {
-            continue;
-        }
-        if di.contains_key(&stem) {
-            continue; // 同名多扩展名只取排序后的第一个，结果稳定
-        }
-        if let Some(url) = crate::icon_data_url_cached(&path, &fname) {
-            dir_bytes += url.len();
-            di.insert(stem, Value::String(url));
+    if heavy {
+        let claimed: std::collections::HashSet<String> = cfg.overrides.values().cloned().collect();
+        let mut dir_bytes: usize = 0;
+        for (stem, path) in config::dir_icon_defaults() {
+            if di.len() >= 256 || dir_bytes >= 6 * 1024 * 1024 {
+                break; // 防呆：icons 目录被谁当下载目录使，也不能把配置广播撑爆
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string())
+            else {
+                continue;
+            };
+            if claimed.contains(&fname) {
+                continue;
+            }
+            if di.contains_key(&stem) {
+                continue; // 同名多扩展名只取排序后的第一个，结果稳定
+            }
+            if let Some(url) = crate::icon_data_url_cached(&path, &fname) {
+                dir_bytes += url.len();
+                di.insert(stem, Value::String(url));
+            }
         }
     }
     let uo: Map<String, Value> = cfg

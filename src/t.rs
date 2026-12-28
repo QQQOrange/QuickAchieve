@@ -1294,10 +1294,26 @@ impl WebviewWindowBuilder {
          * 借用它（`wry::WebView` 不带生命周期），leak 是为了满足 wry
          * "别在 WebView 还活着时丢弃 context" 的提醒；一个 context 也就几十字节。
          * 多个窗口指向同一个目录时，WebView2 会复用同一个 environment。 */
-        let ctx: &'static mut wry::WebContext =
-            Box::leak(Box::new(wry::WebContext::new(Some(
-                crate::config::webview_data_dir(),
-            ))));
+        /* v3.0.9：**全进程只建一个 `WebContext`**。原来每建一个窗口就
+         * `Box::leak` 一个 —— 而 OCR 结果窗、翻译窗、更新窗这些是反复开关的，
+         * 开关一次就永久的泄漏一个 context（以及它背后的 WebView2 environment
+         * 句柄）。窗口都在主线程上建，所以用 thread_local 缓存这个 pointer 即可；
+         * 仍然不释放（wry 要求 context 活得比 WebView 久，这点和原来的 leak
+         * 一样，只是从"每窗一个"变成"全进程一个"）。 */
+        thread_local! {
+            static WEB_CTX: std::cell::Cell<*mut wry::WebContext> =
+                const { std::cell::Cell::new(std::ptr::null_mut()) };
+        }
+        let ctx: &'static mut wry::WebContext = WEB_CTX.with(|c| unsafe {
+            let mut p = c.get();
+            if p.is_null() {
+                p = Box::into_raw(Box::new(wry::WebContext::new(Some(
+                    crate::config::webview_data_dir(),
+                ))));
+                c.set(p);
+            }
+            &mut *p
+        });
         let mut wvb = WebViewBuilder::new_with_web_context(ctx)
             .with_url(&self.url)
             .with_initialization_script(&init)
@@ -1318,8 +1334,31 @@ impl WebviewWindowBuilder {
         let label = self.label.clone();
         wvb = wvb.with_ipc_handler(move |req: wry::http::Request<String>| {
             let body = req.body().clone();
-            if let Ok(mut q) = global().queue.lock() {
+            /* v3.0.9：**队列要有上限**。主线程在跑模态对话框 / 长同步命令时
+             * `drain_ipc` 不会被调，页面那边（定时轮询、出错重试、失控的
+             * 脚本循环）能把请求一直堆进来，内存无上限地涨，而且主线程恢复
+             * 后要把这几千条挨个跑完才轮到用户真正点的那个操作。
+             * 到顶就丢**最老的**一条，并立刻给它的 Promise 回一个错误 ——
+             * 不能让调用方永远挂着（前端默认不挂超时）。 */
+            let mut overflow: Option<(String, String)> = None;
+            {
+                let mut q = match global().queue.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                while q.len() >= IPC_QUEUE_MAX {
+                    match q.pop_front() {
+                        Some(old_one) => {
+                            overflow = Some(old_one);
+                            break;
+                        }
+                        None => break,
+                    }
+                }
                 q.push_back((label.clone(), body));
+            }
+            if let Some((ol, ob)) = overflow {
+                reject_overflowed(&ol, &ob);
             }
             send_event(HostEvent::Pump);
         });
@@ -2367,6 +2406,22 @@ fn handle_window_event(window_id: WindowId, event: &tao::event::WindowEvent) {
     } else {
         None
     };
+    /* v3.0.9：**全局 `Builder::on_window_event` 终于被调用了**。
+     *
+     * 它以前是死代码：`run()` 里把回调塞进 `BUILDER_WIN_EVENT` 之后**再没有
+     * 任何地方读过**（`main.rs` 里挂的"锁屏窗不许关""设置窗关了改成隐藏"
+     * "OCR 窗记住尺寸"三条因此从未生效 —— 用户按 Alt+F4 真能把锁屏窗关掉）。
+     * 现在在派发完该窗口自己的监听者之后补调一次全局回调，`prevent_close`
+     * 的口径不变（全局回调同样能置位）。 */
+    if let Some(f) = BUILDER_WIN_EVENT.get() {
+        if let Some(app) = APP.get() {
+            let w = WebviewWindow {
+                app: app.clone(),
+                label: label.clone(),
+            };
+            f(&w, &ev);
+        }
+    }
     for h in &handlers {
         h(&ev);
     }
@@ -2398,6 +2453,27 @@ fn handle_window_event(window_id: WindowId, event: &tao::event::WindowEvent) {
             });
         }
     }
+}
+
+/// IPC 队列上限（v3.0.9）。正常情况下同时在排队的请求个位数；512 足够宽，
+/// 又能在主线程长时间被占住时挡住无限堆积。
+const IPC_QUEUE_MAX: usize = 512;
+
+/// 队列满时被挤掉的那条请求：给它的 Promise 回一个错误（否则前端永远挂着）。
+fn reject_overflowed(label: &str, body: &str) {
+    let v: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let id = v.get("id").cloned().unwrap_or(Value::Null);
+    let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("?");
+    crate::win::log(&format!("ipc: 队列已满（{IPC_QUEUE_MAX}），丢弃最老的一条 {cmd}"));
+    reply(
+        label,
+        &id,
+        false,
+        "\"主线程繁忙，请求排队已满被丢弃，请稍后重试\"",
+    );
 }
 
 fn drain_ipc() {
@@ -2442,6 +2518,14 @@ fn run_ipc(label: &str, body: &str) {
         }
     };
 
+    /* v3.0.9：**启动密码锁的纵深防御**。锁屏时前端只该调下面这几个命令，
+     * 其余一律拒掉 —— 万一锁屏窗之外还有别的窗口活着（旧缓存页、被脚本
+     * 打开的窗），也不能绕过解锁去读配置 / 改设置 / 触发取词。 */
+    if locked_now() && !LOCK_ALLOWED.contains(&cmd.as_str()) {
+        crate::win::log(&format!("ipc: 程序已锁定，拒绝 {cmd}"));
+        reply(label, &id, false, "\"程序已锁定，请先解锁\"");
+        return;
+    }
     let Some(&(f, is_async)) = table.get(cmd.as_str()) else {
         reply(label, &id, false, &format!("\"未知命令 {cmd}\""));
         return;
@@ -2486,10 +2570,45 @@ fn run_ipc(label: &str, body: &str) {
         });
         return;
     }
-    match f(&ctx, &args) {
-        Ok(v) => reply(label, &id, true, &v.to_string()),
-        Err(e) => reply(label, &id, false, &serde_json::to_string(&e).unwrap_or("\"\"".into())),
+    /* v3.0.9：**同步命令也要兜 panic**。
+     *
+     * 同步命令跑在主线程的 `drain_ipc` 里，之前没有 `catch_unwind` ——
+     * 任何一处 panic 都会一路穿过事件循环（Windows 上是 abort / 弹崩溃框），
+     * 整个程序直接没；而 async 分支早就接住了并回一条错误让界面自己收场。
+     * 现在两边口径一致：接住 panic、记日志、回错误，主循环继续跑。 */
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&ctx, &args)));
+    match out {
+        Ok(Ok(v)) => reply(label, &id, true, &v.to_string()),
+        Ok(Err(e)) => reply(label, &id, false, &serde_json::to_string(&e).unwrap_or("\"\"".into())),
+        Err(_) => {
+            let msg = format!("命令 {cmd} 内部出错（已捕获，详见日志）");
+            crate::win::log(&format!("ipc: 同步命令 {cmd} panic，已捕获"));
+            reply(
+                label,
+                &id,
+                false,
+                &serde_json::to_string(&msg).unwrap_or_else(|_| "\"\"".into()),
+            );
+        }
     }
+}
+
+/// 锁屏状态下允许的命令（锁屏页 + 它引的 shared.js / i18n.js / 窗口拖动）。
+const LOCK_ALLOWED: &[&str] = &[
+    "verify_startup_password",
+    "quit_locked_app",
+    "get_config",
+    "log_msg",
+    "__qs_window_op",
+    "app_is_locked",
+    "startup_password_configured",
+];
+
+/// 现在是不是锁着？（读 `main.rs` 的 `LOCKED`；单测环境里自然为 false。）
+fn locked_now() -> bool {
+    // 用 `catch_unwind` 隔离：t.rs 的单测不初始化 main 的运行时全局状态，
+    // 但 `app_locked()` 只读一个原子量，不会 panic。
+    crate::app_locked()
 }
 
 fn reply(label: &str, id: &Value, ok: bool, payload: &str) {

@@ -36,7 +36,7 @@ pub(crate) fn dismiss_bar() {
      * ⚠ 退出路径的兜底见 `shutdown_common()` —— 那边是**同步**调一次，
      *   否则后台线程可能还没被调度，进程就没了。 */
     if clip::deferred_pending() {
-        std::thread::spawn(clip::restore_deferred);
+        std::thread::spawn(crate::restore_deferred_locked);
     }
     if dismiss_held() {
         // 有人要收，但现在不许：记一笔，等 bar_hold(false) 时补上。

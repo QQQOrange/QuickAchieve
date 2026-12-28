@@ -262,6 +262,23 @@ mod tests {
         assert_eq!(take_move_max(), (0, 0), "note_down 必须清掉上一轮的最大位移");
     }
 
+    /// v3.0.9：`take_move_max` 改由钩子在 `Up` 入队前当场取走，快照随事件走 ——
+    /// 之后哪怕下一次手势的 `note_down` 清零了原子量，A 的快照仍然是 A 的。
+    /// （v3.0.6 记录的跨手势窄竞态就断在这里。）
+    #[test]
+    fn 位移快照随事件走不受下一次手势影响() {
+        note_down(10, 10);
+        note_move(60, 10);
+        // 手势 A 的 Up：钩子在这里取快照
+        let snap_a = take_move_max();
+        assert_eq!(snap_a, (50, 0));
+        // 手势 B 立刻开始（消费线程还没来得及处理 A 的 Up）
+        note_down(0, 0);
+        note_move(1, 1);
+        assert_eq!(snap_a, (50, 0), "A 的快照不能被 B 的 note_down/note_move 改写");
+        assert_eq!(take_move_max(), (1, 1), "B 的最大位移只属于 B");
+    }
+
     /// v3.0.5：channel 满了必须**丢弃并计数**，绝不能阻塞钩子回调。
     ///
     /// 这条守的是"钩子被系统静默摘掉"：低级钩子有 300ms 的
@@ -327,8 +344,8 @@ mod tests {
 
         let before = dropped_events();
         for i in 0..10 {
-            send(Ev::Down(i, i, i as u32, false, false));
-            send(Ev::Up(i, i, i as u32, false));
+            send(Ev::Down(i, i, i as u32, false));
+            send(Ev::Up(i, i, i as u32, false, 0, 0));
         }
         // ① 关键通道里必须正好躺着 20 条，一条不少。
         let mut got = 0usize;
@@ -402,19 +419,26 @@ mod tests {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Ev {
-    /// 左键按下。字段 `(x, y, 时刻, 此刻是否按着 Ctrl, 起点是不是文字表面)`。
+    /// 左键按下。字段 `(x, y, 时刻, 此刻是否按着 Ctrl)`。
     ///
     /// 为什么 ctrl 要在钩子里取：见 `KeyDown` 的注释 —— 消费线程是异步的，
     /// 等它排到这条鼠标事件时用户可能已经把 Ctrl 松开了。触发方式 =「按住
     /// Ctrl 才弹」时，这一位就是唯一可靠的判据（v2.14.0）。
     ///
-    /// 为什么文字表面也要在钩子里判：`WM_LBUTTONDOWN` 是"用户按下去"的
-    /// 第一现场，此刻指针还停在文字上；等消费线程处理时用户已经拖走，
-    /// 再去问就可能问错位置了。这一位只服务一个兜底：取词通道全失败时，
-    /// 只要起手在文字表面，也照样弹横条（用户口径：「任何情况下选中文字都要弹」）。
-    Down(i32, i32, u32, bool, bool),
-    /// 左键抬起，同上。
-    Up(i32, i32, u32, bool),
+    /// ⚠ v3.0.9：**「起点是不是文字表面」不再在钩子回调里判**。
+    /// `win::text_surface_at` 要 `GetGUIThreadInfo` 等跨线程查询，目标线程
+    /// 卡死时能把低级钩子回调拖过 300ms 的 `LowLevelHooksTimeout` ——
+    /// 后果是系统静默摘钩、用户侧表现为"划词突然失灵，重启才好"。
+    /// 现在改为消费线程在 `Ev::Up` 需要兜底判据时用起点 `(sx, sy)` 现算
+    /// （见 main.rs 的 `ok_sel`）。该值只服务"取词全失败也弹条"的兜底，
+    /// 晚几毫秒算不影响语义。
+    Down(i32, i32, u32, bool),
+    /// 左键抬起。字段 `(x, y, 时刻, 此刻是否按着 Ctrl, 最大位移dx, 最大位移dy)`。
+    ///
+    /// v3.0.9：最大拖动位移改在**钩子里、`Up` 发出之前**当场 `take_move_max()`
+    /// 取走并塞进事件（见 `take_move_max` 的注释）。消费线程只读事件里这个
+    /// 快照，不再自己去摸全局原子量，跨手势竞态因此消失。
+    Up(i32, i32, u32, bool, u32, u32),
     /// 键盘按下。
     ///
     /// 字段：`(vk, 剪贴板序号, ctrl, alt, shift, win, 是不是我们自己注入的)`
@@ -590,29 +614,20 @@ fn note_move(x: i32, y: i32) {
 
 /// 取走本次手势的最大位移 `(dx, dy)`（像素），并清零。
 ///
-/// 消费线程在 `Ev::Up` 时调一次。返回的是**绝对值**，
+/// **钩子线程在 `WM_LBUTTONUP` 里、`send(Up)` 之前调它**，把结果作为
+/// `Ev::Up` 的最后两个字段交给消费线程。返回的是**绝对值**，
 /// 判据 `(dx > 4 || dy > 4)` 与旧代码 `(x - dx).abs() > 4 || (y - dy).abs() > 4`
 /// 逐字等价。
 ///
-/// # ⚠ 已知窄竞争（v3.0.6 记录，**本次不改**）
+/// # v3.0.9：跨手势窄竞态已消除
 ///
-/// `note_down`（钩子线程）和 `take_move_max`（消费线程）都在动同一组原子量，
-/// 而且**没有任何互斥**。存在这样一个窗口：
+/// v3.0.6 记录过一个窗口：消费线程处理手势 A 的 `Up` 时才 `take_move_max()`，
+/// 而钩子线程可能已经为手势 B 的 `Down` 调过 `note_down` 把原子量清零 ——
+/// 手势 A 的拖拽判定就被读成 false。
 ///
-///   1. 用户完成手势 A，钩子 `send(Up)`；
-///   2. 消费线程还没排到这条 `Up`（它正被上一次的取词流程拖住）；
-///   3. 用户**极快**地开始了手势 B —— 钩子 `note_down` 把 `MAX_DX/MAX_DY` 清零；
-///   4. 消费线程这才处理手势 A 的 `Up`，`take_move_max()` 读到的是**手势 B 的**
-///      （已被清零的）值 → 手势 A 的拖拽判定可能从 true 翻成 false。
-///
-/// QA 判为概率极低（要"消费线程被拖住" **且** "用户在同一次卡顿里完成两次手势"
-/// 同时成立），**本轮不改逻辑**。真要修的话方向是给每条 `Ev::Up` 带上自己的
-/// 最大位移快照（钩子里当场 `swap` 出来塞进事件），代价是 `Ev` 多两个字段 +
-/// 每条 `Up` 一次 `swap`；这属于独立的后续项。
-///
-/// 注意 v3.0.6 把 `Down` / `Up` 改走独立无界通道（`TX_CRIT`）之后，
-/// 这两条事件**不会再因为通道满而丢**，所以"消费线程排到 Up"的时刻只取决于
-/// 它自己有多忙 —— 这个窗口的成因没变，概率也没变。
+/// 现在 `swap` 发生在**钩子线程里、`Up` 入队之前**：钩子回调单线程按序执行，
+/// 手势 A 的 `Up` 与手势 B 的 `Down` 之间有严格的先后，快照一旦塞进事件就
+/// 只属于那一轮。消费线程再晚处理，读到的都是 A 自己的值。
 pub fn take_move_max() -> (u32, u32) {
     (
         MAX_DX.swap(0, Ordering::Relaxed),
@@ -692,20 +707,22 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
                     /* ⚠ v3.0.5：起点要在 `send(Down)` **之前**记好，
                      * 否则消费线程可能先收到 Down、钩子才把上一轮的最大位移清掉。 */
                     note_down(info.pt.x, info.pt.y);
-                    send(Ev::Down(
+                    /* v3.0.9：钩子回调里只做**廉价**的事（记起点、读修饰键、
+                     * 入队）。`text_surface_at` 之类的跨线程查询已移到消费线程。 */
+                    send(Ev::Down(info.pt.x, info.pt.y, info.time, win::ctrl_down()));
+                }
+                WM_LBUTTONUP => {
+                    // 快照必须在这里、`Up` 入队之前取走（见 take_move_max 的注释）。
+                    let (mdx, mdy) = take_move_max();
+                    send(Ev::Up(
                         info.pt.x,
                         info.pt.y,
                         info.time,
                         win::ctrl_down(),
-                        win::text_surface_at(info.pt.x, info.pt.y) || win::cursor_is_ibeam(),
+                        mdx,
+                        mdy,
                     ));
                 }
-                WM_LBUTTONUP => send(Ev::Up(
-                    info.pt.x,
-                    info.pt.y,
-                    info.time,
-                    win::ctrl_down(),
-                )),
                 /* ⚠ 鼠标移动**只在左键按着的时候**才处理。
                  *
                  * 钩子回调跑在系统输入链路上，有 LowLevelHooksTimeout（默认

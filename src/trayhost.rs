@@ -451,8 +451,14 @@ pub fn remove() {
         ));
     }
 }
-pub fn balloon(title: &str, text: &str) {
-    let Some(hwnd) = ensure_msg_window() else { return };
+/// 发出托盘系统通知，返回 Windows 是否接受了这次通知。
+///
+/// v3.0.9：返回值供启动通知记录/兜底 —— `Shell_NotifyIconW` 失败通常意味着
+/// 托盘还没挂上（登录初期 Explorer 未就绪），调用方可以据此改走应用内提示。
+pub fn balloon(title: &str, text: &str) -> bool {
+    let Some(hwnd) = ensure_msg_window() else {
+        return false;
+    };
     let (hicon, tip) = {
         let g = match SLOT.lock() {
             Ok(g) => g,
@@ -460,9 +466,12 @@ pub fn balloon(title: &str, text: &str) {
         };
         match g.as_ref() {
             Some(s) => (s.hicon, s.def.tip.clone()),
-            None => return,
+            None => return false,
         }
     };
+    if hicon == 0 {
+        return false;
+    }
     let mut nid = NOTIFYICONDATAW::default();
     fill_nid(&mut nid, hwnd, hicon, &tip);
     nid.uFlags |= NIF_INFO;
@@ -475,9 +484,7 @@ pub fn balloon(title: &str, text: &str) {
     nid.dwInfoFlags = NIIF_INFO;
     // 老系统认这个（毫秒），Win10+ 由系统的通知时长接管
     nid.Anonymous.uTimeout = 5000;
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() }
 }
 
 pub fn set_icon(png: &[u8]) {

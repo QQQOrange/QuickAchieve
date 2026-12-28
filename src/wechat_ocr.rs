@@ -1566,18 +1566,21 @@ impl Engine {
     }
 
     fn recognize(&mut self, png: &[u8], timeout: Duration) -> Result<String, String> {
-        let dir = std::env::temp_dir();
+        let dir = wechat_temp_dir();
         let ext = if png.starts_with(&[0xFF, 0xD8, 0xFF]) { "jpg" } else { "png" };
         let path = dir.join(format!(
             "QuickAchieve-wechat-{}-{}.{ext}",
             std::process::id(),
             self.next_task
         ));
-        std::fs::write(&path, png).map_err(|e| format!("写临时图片失败：{e}"))?;
+        // ⚠ 必须写完立即关闭句柄再发请求：WeChatOCR 会按路径自己再打开这张图，
+        // 若我们还持有句柄或文件带 delete-on-close 标记，它会直接返回错误码 -1。
+        // 文件删除交给 TempImageFile 的 Drop（正常/失败/提前返回都会清掉）。
+        let file = TempImageFile::write(path, png)?;
         let task = self.next_task;
         self.next_task = if self.next_task >= 32 { 1 } else { self.next_task + 1 };
 
-        let req = encode_request(task as i32, &path.to_string_lossy());
+        let req = encode_request(task as i32, &file.path().to_string_lossy());
         let deadline = Instant::now() + timeout;
         let result = unsafe {
             let wi = (self.api.create_write)(METHOD_PUSH, 0, REQUEST_ID_OCR_PUSH);
@@ -1598,8 +1601,37 @@ impl Engine {
                 }
             }
         };
-        let _ = std::fs::remove_file(&path);
+        drop(file); // 响应收完再删临时图
         result
+    }
+}
+
+/// 微信 OCR 临时文件目录（缓存一次 `%TEMP%`）。
+fn wechat_temp_dir() -> &'static std::path::PathBuf {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(std::env::temp_dir)
+}
+
+/// 微信 OCR 的临时图片：写入后**立刻关闭文件句柄**（WeChatOCR 才能按路径打开），
+/// 离开作用域（含提前 return）自动删除，避免残留临时图。
+struct TempImageFile {
+    path: std::path::PathBuf,
+}
+
+impl TempImageFile {
+    fn write(path: std::path::PathBuf, bytes: &[u8]) -> Result<Self, String> {
+        std::fs::write(&path, bytes).map_err(|e| format!("写临时图片失败：{e}"))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempImageFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -1608,8 +1640,16 @@ fn wait_response(engine: &Engine, task: i32, deadline: Instant) -> Result<String
     // （外层 Mutex），队列里不会有别的任务的响应。
     let rx = &engine.rx;
     let mut saw_empty = false;
+    // 收到本任务的空结果（err=0 且文本为空）后最多再等一小会儿看有没有后续包，
+    // 等不到就按「图里没有字」返回。以前会一直等到整轮超时（25 秒）——
+    // 空白区域识别会因此卡满 25 秒，后面排队的识别也全被堵住。
+    let mut empty_until: Option<Instant> = None;
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let eff_deadline = match empty_until {
+            Some(e) if e < deadline => e,
+            _ => deadline,
+        };
+        let left = eff_deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             if saw_empty {
                 return Ok(String::new()); // 图里确实没有字
@@ -1634,6 +1674,9 @@ fn wait_response(engine: &Engine, task: i32, deadline: Instant) -> Result<String
                         return Ok(text);
                     }
                     saw_empty = true;
+                    if empty_until.is_none() {
+                        empty_until = Some(Instant::now() + Duration::from_millis(400));
+                    }
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1661,20 +1704,30 @@ fn put_varint(out: &mut Vec<u8>, mut n: u64) {
 }
 
 fn encode_request(task: i32, path: &str) -> Vec<u8> {
-    let mut pic = Vec::new();
-    pic.push(0x0a); // PicPaths.pic_path = 1
-    put_varint(&mut pic, path.len() as u64);
-    pic.extend_from_slice(path.as_bytes());
-
-    let mut out = Vec::new();
+    // 单次分配直写：先算内层 PicPaths 长度，再按外层字段顺序直接写入，
+    // 省掉先建 `pic` 临时 Vec 再整段拷贝一份。
+    let path_len = path.len();
+    let inner = 1 + put_varint_len(path_len as u64) + path_len;
+    let mut out = Vec::with_capacity(3 + 10 + 1 + put_varint_len(inner as u64) + inner);
     out.push(0x08); // unknow = 1
     put_varint(&mut out, 0);
     out.push(0x10); // task_id = 2
     put_varint(&mut out, task as u64);
     out.push(0x1a); // pic_path = 3
-    put_varint(&mut out, pic.len() as u64);
-    out.extend_from_slice(&pic);
+    put_varint(&mut out, inner as u64);
+    out.push(0x0a); // PicPaths.pic_path = 1
+    put_varint(&mut out, path_len as u64);
+    out.extend_from_slice(path.as_bytes());
     out
+}
+
+fn put_varint_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
 }
 
 fn get_varint(b: &[u8], i: &mut usize) -> Option<u64> {
@@ -1871,6 +1924,58 @@ mod tests {
         let n = get_varint(&b, &mut i).unwrap() as usize;
         assert_eq!(b[i], 0x0a);
         assert!(b.len() >= i + n);
+        // 和旧「先建 pic 再拷贝」的参考实现逐字节一致（含长路径的多字节 varint）
+        fn reference(task: i32, path: &str) -> Vec<u8> {
+            let mut pic = Vec::new();
+            pic.push(0x0a);
+            put_varint(&mut pic, path.len() as u64);
+            pic.extend_from_slice(path.as_bytes());
+            let mut out = Vec::new();
+            out.push(0x08);
+            put_varint(&mut out, 0);
+            out.push(0x10);
+            put_varint(&mut out, task as u64);
+            out.push(0x1a);
+            put_varint(&mut out, pic.len() as u64);
+            out.extend_from_slice(&pic);
+            out
+        }
+        let long = "a".repeat(300);
+        for (task, path) in [
+            (0, ""),
+            (1, "x.png"),
+            (300, r"C:\Users\用户\AppData\Local\Temp\QuickAchieve-wechat-1234-31.jpg"),
+            (7, long.as_str()),
+        ] {
+            assert_eq!(encode_request(task, path), reference(task, path), "task={task} len={}", path.len());
+        }
+    }
+
+    #[test]
+    fn temp_image_is_closed_readable_then_auto_deleted() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "QuickAchieve-wechat-test-{}-{nonce}.png",
+            std::process::id(),
+        ));
+        let data = b"\x89PNG\r\n\x1a\nhello";
+        let f = TempImageFile::write(path.clone(), data).expect("写临时图");
+        // 句柄已关闭：模拟 WeChatOCR 用独占方式重新打开必须成功
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut probe = std::fs::OpenOptions::new();
+            probe.read(true).share_mode(0); // 不允许任何共享 → 我们若还握着句柄就会失败
+            let mut probe = probe.open(&path).expect("WeChatOCR 应能按路径重新打开临时图");
+            let mut got = Vec::new();
+            std::io::Read::read_to_end(&mut probe, &mut got).unwrap();
+            assert_eq!(got, data);
+        }
+        assert!(path.is_file());
+        drop(f);
+        assert!(!path.exists(), "守卫 drop 后应自动删除");
     }
 
     #[test]
@@ -2618,5 +2723,96 @@ mod tests {
             exe_err.replace("恶意程序", "恶意文件"),
             "exe 与 dll 的裁决必须完全一致（只有文案里的\"恶意文件/恶意程序\"不同）"
         );
+    }
+
+    /// 真实微信 OCR 端到端自检（默认忽略，需要本机装有微信 OCR 组件）：
+    /// `cargo test --offline live_wechat_ocr -- --ignored --nocapture`
+    ///
+    /// 现画一张带文字的 PNG（GDI 白底黑字），喂给 `recognize()`。
+    /// 回归点：临时图若带 delete-on-close 标记或写完后句柄没关，WeChatOCR 子进程
+    /// 按路径打不开图，会直接回错误码 -1（部署后实测过这个故障），这里就会失败。
+    #[test]
+    #[ignore]
+    fn live_wechat_ocr_recognizes_rendered_text() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{COLORREF, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+            SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_NOPREFIX,
+            DT_WORDBREAK, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+        };
+        const W: i32 = 720;
+        const H: i32 = 160;
+        let png = unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid(), "CreateCompatibleDC");
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: W,
+                    biHeight: -H,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("CreateDIBSection");
+            SelectObject(dc, HGDIOBJ(dib.0));
+            std::ptr::write_bytes(bits as *mut u8, 0xFF, (W * H * 4) as usize);
+            let font = CreateFontW(
+                -44, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"),
+            );
+            assert!(!font.0.is_null(), "CreateFontW");
+            let old = SelectObject(dc, HGDIOBJ(font.0));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0x0000_0000));
+            let mut text: Vec<u16> = "Quick Achieve 12345\n微信本地识别 OCR 测试"
+                .encode_utf16()
+                .collect();
+            let mut rc = RECT { left: 24, top: 16, right: W - 24, bottom: H - 16 };
+            DrawTextW(dc, &mut text, &mut rc, DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+
+            let mut img = image::RgbaImage::new(W as u32, H as u32);
+            let src = std::slice::from_raw_parts(bits as *const u8, (W * H * 4) as usize);
+            for (i, px) in img.pixels_mut().enumerate() {
+                let o = i * 4;
+                *px = image::Rgba([src[o + 2], src[o + 1], src[o], 0xFF]);
+            }
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+            let _ = DeleteDC(dc);
+            let mut cur = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut cur, image::ImageFormat::Png)
+                .expect("编码 PNG");
+            cur.into_inner()
+        };
+        // 测试构建里 `config::data_dir()` 指向测试专用目录，`detect()` 找不到真实数据目录，
+        // 所以这里直接用 %APPDATA%\QuickAchieve\wechat-ocr 构造 Install（与正式版 detect 同源）。
+        let dir = std::path::PathBuf::from(
+            std::env::var("APPDATA").unwrap_or_else(|_| r"C:\Users\64381\AppData\Roaming".into()),
+        )
+        .join("QuickAchieve")
+        .join("wechat-ocr");
+        let exe = dir.join("WeChatOCR.exe");
+        let lib = dir.join("mmmojo_64.dll");
+        if !exe.is_file() || !lib.is_file() {
+            eprintln!("跳过：本机没有 {dir:?} 下的微信 OCR 组件");
+            return;
+        }
+        let mut eng = Engine::start(Install { exe, lib_dir: dir })
+            .expect("微信 OCR 引擎必须能启动");
+        let got = eng
+            .recognize(&png, Duration::from_secs(25))
+            .expect("微信 OCR 必须成功（错误码 -1 = 临时图打不开）");
+        println!("wechat ocr => {got:?}");
+        assert!(!got.trim().is_empty(), "识别结果为空：{got:?}");
     }
 }

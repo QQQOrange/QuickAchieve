@@ -471,20 +471,26 @@ pub fn mime_of_bytes(b: &[u8]) -> &'static str {
 
 /// 图片字节 → `data:` URL（MIME 按真实内容给）。
 pub fn data_url(bytes: &[u8]) -> String {
-    format!(
-        "data:{};base64,{}",
-        mime_of_bytes(bytes),
-        crate::config::base64(bytes)
-    )
+    let mime = mime_of_bytes(bytes);
+    let mut out = Vec::with_capacity(22 + mime.len() + bytes.len().div_ceil(3) * 4);
+    out.extend_from_slice(b"data:");
+    out.extend_from_slice(mime.as_bytes());
+    out.extend_from_slice(b";base64,");
+    crate::config::push_base64(bytes, &mut out);
+    // SAFETY：前缀与 base64 输出全是 ASCII。
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
-/// 十六进制小写。
+/// 十六进制小写（查表直写，别对每个字节 `format!` 一次）。
 fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 15) as usize]);
     }
-    s
+    // SAFETY：只写入 ASCII 十六进制字符。
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// SHA-256 的十六进制小写（腾讯云 TC3、有道 v3 都要）。
@@ -531,11 +537,15 @@ fn now_secs() -> u64 {
 
 /// 截断长文本（错误信息里带上响应体，但别把几 MB 塞进日志）。
 fn truncate(s: &str, max: usize) -> String {
-    let t: String = s.chars().take(max).collect();
-    if s.chars().count() > max {
-        format!("{t}…")
-    } else {
-        t
+    // 一趟扫描：找到第 max+1 个字符的起点就是前 max 个字符的字节边界。
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => {
+            let mut t = String::with_capacity(idx + '…'.len_utf8());
+            t.push_str(&s[..idx]);
+            t.push('…');
+            t
+        }
+        None => s.to_string(),
     }
 }
 
@@ -858,14 +868,27 @@ fn youdao(
 /// 就是图片 base64）。⚠ 不是 `sha256(base64)` —— 图片 base64 几乎不可能
 /// 落到 ≤20 那支，写成 sha256 等于**每个请求都签错**，服务端固定回 202。
 pub fn youdao_sign(app_key: &str, img_b64: &str, salt: &str, curtime: &str, secret: &str) -> String {
-    let chars: Vec<char> = img_b64.chars().collect();
-    let n = chars.len();
-    let input = if n <= 20 {
-        img_b64.to_string()
+    // base64 是纯 ASCII：长度就是字符数，直接按字节切片拼截断串即可。
+    // 旧实现把整段几 MB 的 base64 收成 `Vec<char>`（4 倍内存）只为取前后 10 个字符；
+    // 非 ASCII 输入仍按字符口径处理，保证语义不变。
+    let input = if img_b64.is_ascii() {
+        let n = img_b64.len();
+        if n <= 20 {
+            img_b64.to_string()
+        } else {
+            format!("{}{}{}", &img_b64[..10], n, &img_b64[n - 10..])
+        }
     } else {
-        let head: String = chars[..10].iter().collect();
-        let tail: String = chars[n - 10..].iter().collect();
-        format!("{head}{n}{tail}")
+        // 非 ASCII 输入（正常 base64 不会走到）：仍按字符口径截前后各 10 个字符，
+        // 但不收 Vec<char>，直接把头尾两小段收成 String。
+        let n = img_b64.chars().count();
+        if n <= 20 {
+            img_b64.to_string()
+        } else {
+            let head: String = img_b64.chars().take(10).collect();
+            let tail: String = img_b64.chars().skip(n - 10).take(10).collect();
+            format!("{head}{n}{tail}")
+        }
     };
     sha256_hex(format!("{app_key}{input}{salt}{curtime}{secret}").as_bytes())
 }
@@ -2041,5 +2064,56 @@ mod tests {
         let has_vision = list2.iter().any(|(_, v)| *v);
         assert!(!has_vision, "这份名单里确实没有视觉模型");
         assert_eq!(list2.len(), 1, "但 parse_models 仍该把它发回来，交给界面说明");
+    }
+
+    #[test]
+    fn hex_truncate_youdao_sign_keep_exact_semantics() {
+        // hex：逐字节小写两位，含前导零
+        assert_eq!(hex(&[]), "");
+        assert_eq!(hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+        assert_eq!(hex(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
+
+        // truncate 按字符数截断：恰好等于上限不追加省略号，超过才追加
+        assert_eq!(truncate("abcdef", 3), "abc…");
+        assert_eq!(truncate("abc", 3), "abc");
+        assert_eq!(truncate("ab", 3), "ab");
+        assert_eq!(truncate("中文测试", 2), "中文…");
+        assert_eq!(truncate("中文", 2), "中文");
+        assert_eq!(truncate("abc", 0), "…");
+        assert_eq!(truncate("", 0), "");
+
+        // 有道签名：ASCII 快路径与按字符截断的参考实现结果必须一致
+        let old_ref = |app_key: &str, img_b64: &str, salt: &str, curtime: &str, secret: &str| {
+            let chars: Vec<char> = img_b64.chars().collect();
+            let n = chars.len();
+            let input = if n <= 20 {
+                img_b64.to_string()
+            } else {
+                let head: String = chars[..10].iter().collect();
+                let tail: String = chars[n - 10..].iter().collect();
+                format!("{head}{n}{tail}")
+            };
+            sha256_hex(format!("{app_key}{input}{salt}{curtime}{secret}").as_bytes())
+        };
+        let imgs = [
+            "abcd",
+            "ABCDEFGHIJKLMNOPQRST",     // 恰好 20
+            "ABCDEFGHIJKLMNOPQRSTU",    // 21
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo+",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo/abc=",
+        ];
+        for img in imgs {
+            assert_eq!(
+                youdao_sign("app", img, "salt", "1700000000", "sec"),
+                old_ref("app", img, "salt", "1700000000", "sec"),
+                "img={img}"
+            );
+        }
+        // 非 ASCII 走原字符路径，同样与参考实现一致
+        let uni = "中文图片名称很长很长很长很长很长很长";
+        assert_eq!(
+            youdao_sign("app", uni, "salt", "1", "sec"),
+            old_ref("app", uni, "salt", "1", "sec")
+        );
     }
 }

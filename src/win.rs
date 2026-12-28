@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     GetDC, GetDIBits, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, ScreenToClient, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    SRCCOPY,
+    BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -4226,19 +4226,64 @@ pub fn startup_approved_reset(name: &str) -> bool {
 /// 用于 `schtasks`：计划任务是"无需 UAC 的提权自启"唯一干净的路子，
 /// 但 windows-rs 的 COM 接口写起来一大坨，命令行版在这里足够稳。
 pub fn run_hidden(exe: &str, args: &[&str]) -> Option<(bool, String)> {
+    use std::io::Read;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new(exe)
+    /* v3.0.9：加超时。原来直接 `.output()` —— 没有上限。`schtasks` 在计划任务
+     * 服务/安全软件卡住时可能永远不返回，而 `autostart_state` / `autostart_repair`
+     * 历史上就是同步命令（主线程）→ 一旦卡住整个界面永久冻死，只能杀进程。
+     * 现在：管道由独立线程抽干（`/Query /XML` 的输出可能超过 4KB 管道缓冲，
+     * 不抽会互相等死），主循环每 15ms `try_wait`，超时强杀并记日志。 */
+    const TIMEOUT_MS: u64 = 8_000;
+    let mut child = std::process::Command::new(exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .ok()?;
-    let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_t = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut b);
+        }
+        b
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut b);
+        }
+        b
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(TIMEOUT_MS);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    log(&format!("run_hidden: {exe} 超时（{TIMEOUT_MS}ms 未返回），已终止"));
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => break None,
+        }
+    };
+    let out = out_t.join().unwrap_or_default();
+    let err = err_t.join().unwrap_or_default();
+    let status = status?;
+    let mut text = String::from_utf8_lossy(&out).trim().to_string();
+    let errs = String::from_utf8_lossy(&err).trim().to_string();
     if text.is_empty() {
-        text = err;
+        text = errs;
     }
-    Some((out.status.success(), text))
+    Some((status.success(), text))
 }
 
 /// 系统的 shell（explorer）准备好没有。
@@ -4710,6 +4755,36 @@ pub fn virtual_screen() -> (i32, i32, i32, i32) {
     }
 }
 
+/// 抓屏复用的 GDI 资源：内存 DC + 位图（只在尺寸变化时重建）。
+///
+/// 以前每次抓区域都 CreateCompatibleDC + CreateCompatibleBitmap + 两次 Delete，
+/// 连着抓同尺寸区域（重复框选同区域、测试连抓）纯属重复劳动。
+/// 像素缓冲仍是每次新分配（GetDIBits 直写到返回值里，避免再克隆一份大缓冲）。
+struct GrabScratch {
+    mem: isize,
+    bmp: HBITMAP,
+    w: i32,
+    h: i32,
+}
+
+// SAFETY：句柄本身只是内核对象数值，可跨线程使用；并发访问由下面的 Mutex 串行化。
+unsafe impl Send for GrabScratch {}
+
+impl Drop for GrabScratch {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.bmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+            }
+            if self.mem != 0 {
+                let _ = DeleteDC(HDC(self.mem as *mut _));
+            }
+        }
+    }
+}
+
+static GRAB_SCRATCH: std::sync::Mutex<Option<GrabScratch>> = std::sync::Mutex::new(None);
+
 /// 抓一块屏幕区域，返回 `(宽, 高, RGBA 像素)`。RGBA 而不是 BGRA —— 后面要
 /// 直接喂给 image crate 编码 PNG。
 pub fn grab_region(x: i32, y: i32, w: i32, h: i32) -> Option<(u32, u32, Vec<u8>)> {
@@ -4717,23 +4792,49 @@ pub fn grab_region(x: i32, y: i32, w: i32, h: i32) -> Option<(u32, u32, Vec<u8>)
         return None;
     }
     unsafe {
+        // 取/建可复用的内存 DC + 位图（尺寸变了才重建，旧资源由 Drop 释放）
+        let mut guard = match GRAB_SCRATCH.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let need_rebuild = match guard.as_ref() {
+            Some(s) => s.w != w || s.h != h,
+            None => true,
+        };
+        if need_rebuild {
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return None;
+            }
+            let mem = CreateCompatibleDC(Some(screen));
+            if mem.is_invalid() {
+                ReleaseDC(None, screen);
+                return None;
+            }
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            ReleaseDC(None, screen);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem);
+                return None;
+            }
+            // 先让 Drop 释放旧资源，再换新
+            *guard = None;
+            *guard = Some(GrabScratch {
+                mem: mem.0 as isize,
+                bmp,
+                w,
+                h,
+            });
+        }
+        let s = guard.as_ref()?;
         let screen = GetDC(None);
         if screen.is_invalid() {
             return None;
         }
-        let mem = CreateCompatibleDC(Some(screen));
-        if mem.is_invalid() {
-            ReleaseDC(None, screen);
-            return None;
-        }
-        let bmp = CreateCompatibleBitmap(screen, w, h);
-        if bmp.is_invalid() {
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-            return None;
-        }
-        let old = SelectObject(mem, HGDIOBJ(bmp.0));
+        let mem = HDC(s.mem as *mut _);
+        let old = SelectObject(mem, HGDIOBJ(s.bmp.0));
         let ok = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok();
+        ReleaseDC(None, screen);
         // 必须先从 DC 里摘出来，否则 GetDIBits 不干活
         SelectObject(mem, old);
 
@@ -4758,17 +4859,13 @@ pub fn grab_region(x: i32, y: i32, w: i32, h: i32) -> Option<(u32, u32, Vec<u8>)
         let mut buf: Vec<u8> = Vec::with_capacity((w as usize) * (h as usize) * 4);
         let lines = GetDIBits(
             mem,
-            bmp,
+            s.bmp,
             0,
             h as u32,
             Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
             &mut info,
             DIB_RGB_COLORS,
         );
-
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
 
         if !ok || lines as i32 != h {
             // lines 是 GetDIBits 实际复制的扫描行数：0 = 直接失败；小于 h =

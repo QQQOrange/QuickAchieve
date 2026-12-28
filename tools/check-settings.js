@@ -58,10 +58,13 @@ for (const m of sBlock.matchAll(/\[\s*'(s-[A-Za-z0-9_-]+)'\s*,\s*'([A-Za-z0-9_-]
 }
 if (!sliders.length) add('SLIDERS 表解析出 0 条（正则失配？）');
 
-/* ---- 3. config_view_of 下发的 key ---- */
-const cvStart = view.indexOf('fn config_view_of(');
+/* ---- 3. config_view_of 下发的 key ----
+ * v3.0.9：`config_view_of` 拆成了薄壳 + `build_view(cfg, heavy)`（轻量视图复用
+ * 同一份 JSON 构造，只是跳过 icons 扫描），下发 key 的 `json!{...}` 在 build_view 里。 */
+let cvStart = view.indexOf('fn build_view(');
+if (cvStart < 0) cvStart = view.indexOf('fn config_view_of(');
 const cvEnd = cvStart < 0 ? -1 : view.indexOf('\n}', cvStart) + 2;
-if (cvStart < 0 || cvEnd < 0) add('settings_view.rs 里找不到 `fn config_view_of(` 的函数体');
+if (cvStart < 0 || cvEnd < 0) add('settings_view.rs 里找不到 `fn config_view_of(` / `fn build_view(` 的函数体');
 const configKeys = new Set();
 if (cvStart >= 0 && cvEnd > cvStart) {
     for (const m of view.slice(cvStart, cvEnd).matchAll(/"([A-Za-z][A-Za-z0-9_]*)"\s*:/g)) configKeys.add(m[1]);

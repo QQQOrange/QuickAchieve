@@ -25,8 +25,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::config::base64;
-
 const TOKEN_URL: &str = "https://aip.baidubce.com/oauth/2.0/token";
 const OCR_ACCURATE: &str = "https://aip.baidubce.com/rest/2.0/ocr/v1/accurate_basic";
 const OCR_GENERAL: &str = "https://aip.baidubce.com/rest/2.0/ocr/v1/general_basic";
@@ -254,7 +252,9 @@ fn precheck(png: &[u8]) -> Result<(), String> {
     // 这里按 ×2 卡（即 base64 ≤ 4MB → 终态 ≤ ~5.6MB），对标准版 8M / 高精度
     // 10M 的官方上限都是保守钳制，故意早一点拒、给「form 里还有 lang 等
     // 其他字段」和百度侧的统计口径留余量。
-    if base64(png).len() * 2 > MAX_FORM_BYTES {
+    // 只算长度，不再先整张编一遍 base64 再量（那是白白分配几百 KB~几 MB）。
+    let b64_len = png.len().div_ceil(3).saturating_mul(4);
+    if b64_len.saturating_mul(2) > MAX_FORM_BYTES {
         return Err(format!(
             "截图太大（{} KB），压缩后再试：请框小一点",
             png.len() / 1024
@@ -501,16 +501,18 @@ fn call_endpoint(
 /// 纯属浪费。更重要的是个别接口/账号组合下开了反而报错，所以默认关。
 fn build_body(png: &[u8], lang: &str, accurate: bool) -> String {
     let lang = normalize_lang(lang);
-    let mut b = format!(
-        "image={}&language_type={}",
-        url_encode(&base64(png)),
-        url_encode(if accurate || GENERAL_LANGS.contains(&lang) {
-            lang
-        } else {
-            // 高精度才支持的语种，降级到标准版时只能收窄成中英混合
-            "CHN_ENG"
-        })
-    );
+    let mut b = String::with_capacity(64 + png.len() / 3 * 4 + png.len() / 16);
+    b.push_str("image=");
+    // 直接编成「base64 再 urlencode」的终态，不再先分配一份完整 base64
+    // 字符串、再 urlencode 出第二份（上传大图时这是两份几 MB 的临时内存）。
+    b.push_str(&url_encode_base64(png));
+    b.push_str("&language_type=");
+    b.push_str(&url_encode(if accurate || GENERAL_LANGS.contains(&lang) {
+        lang
+    } else {
+        // 高精度才支持的语种，降级到标准版时只能收窄成中英混合
+        "CHN_ENG"
+    }));
     b.push_str("&detect_direction=true");
     b.push_str("&paragraph=true");
     b.push_str("&probability=true");
@@ -686,22 +688,25 @@ pub fn clean_spaces(text: &str) -> String {
         // NBSP 时智能清理也漏刀，和强力模式的口径对齐。
         c.is_whitespace() && c != '\n' && c != '\r'
     }
-    // 位置 k 往左数（含 chars[k] 自己），连续 word 字符的长度。
+    // 位置 k（字节下标）往左数连续 word 字符的长度（word 只含 ASCII 字母数字，
+    // 逐字节判断等价于逐字符，遇到多字节字符/非字母数字自然停下）。
     // 用来区分「单词」（≥2）和「散字母/散数字」（=1）。
-    fn run_back(chars: &[char], k: usize) -> usize {
+    fn run_back(text: &str, start: usize) -> usize {
+        let bytes = text.as_bytes();
         let mut n = 0;
-        let mut i = k as isize;
-        while i >= 0 && is_word(chars[i as usize]) {
+        let mut i = start;
+        while i > 0 && is_word(bytes[i - 1] as char) {
             n += 1;
             i -= 1;
         }
         n
     }
-    // 位置 k 往右数（含 chars[k] 自己）
-    fn run_fwd(chars: &[char], k: usize) -> usize {
+    // 从字节下标 k 往右数连续 word 字符的长度（同上，ASCII 一字节一字符）
+    fn run_fwd(text: &str, start: usize) -> usize {
+        let bytes = text.as_bytes();
         let mut n = 0;
-        let mut i = k;
-        while i < chars.len() && is_word(chars[i]) {
+        let mut i = start;
+        while i < bytes.len() && is_word(bytes[i] as char) {
             n += 1;
             i += 1;
         }
@@ -723,28 +728,40 @@ pub fn clean_spaces(text: &str) -> String {
         }
     }
 
-    let chars: Vec<char> = text.chars().collect();
+    // 直接在 UTF-8 字节下标上扫描：不再把整段文本收成 Vec<char>（长文本 4 倍内存）。
+    // 空格串可能含多字节空白（U+3000 / NBSP 等），按字符步进；单词只含 ASCII
+    // 字母数字，所以前/后连续 word 长度可直接按字节数出来。
     let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if is_space(chars[i]) {
-            let mut j = i;
-            while j < chars.len() && is_space(chars[j]) {
-                j += 1;
+    let mut i = 0usize;
+    while i < text.len() {
+        let c = text[i..].chars().next().expect("i 始终停在字符边界");
+        if is_space(c) {
+            let start = i;
+            let mut j = i + c.len_utf8();
+            while j < text.len() {
+                let cj = text[j..].chars().next().expect("j 始终停在字符边界");
+                if !is_space(cj) {
+                    break;
+                }
+                j += cj.len_utf8();
             }
-            let prev = if i == 0 { None } else { Some(chars[i - 1]) };
-            let next = chars.get(j).copied();
+            let prev = if start == 0 {
+                None
+            } else {
+                text[..start].chars().next_back()
+            };
+            let next = text[j..].chars().next();
             let (pn, nn) = (
-                if i == 0 { 0 } else { run_back(&chars, i - 1) },
-                run_fwd(&chars, j),
+                if start == 0 { 0 } else { run_back(text, start) },
+                run_fwd(text, j),
             );
             if keep(prev, pn, next, nn) {
-                out.extend(chars[i..j].iter().copied());
+                out.push_str(&text[start..j]);
             }
             i = j;
         } else {
-            out.push(chars[i]);
-            i += 1;
+            out.push(c);
+            i += c.len_utf8();
         }
     }
     out
@@ -794,8 +811,14 @@ pub fn recognize_with(
     // 上传前压一压（见 prepare_for_upload 的注释）—— 这是 OCR 提速的大头。
     // ⚠ 压缩放在 precheck 之前：原本 precheck 会把"base64 之后超 4MB"的大图
     //   直接拒掉，而压一遍之后它完全在限度内，等于顺手多救回一批大截图。
-    let prepared = prepare_for_upload(png);
-    let png: &[u8] = &prepared;
+    // 框选线程出的就是 JPEG，直接借用切片，别再整份拷一遍。
+    let prepared;
+    let png: &[u8] = if is_jpeg(png) {
+        png
+    } else {
+        prepared = prepare_for_upload(png);
+        &prepared
+    };
     precheck(png)?;
 
     let name: &str = if accurate { "高精度版" } else { "标准版" };
@@ -1178,14 +1201,63 @@ pub fn local_available() -> Result<(), String> {
     Ok(())
 }
 
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+fn is_url_safe(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+}
+
+/// 把一个字节按百分号编码写进 `out`。
+fn push_url_encoded(out: &mut Vec<u8>, b: u8) {
+    if is_url_safe(b) {
+        out.push(b);
+    } else {
+        out.push(b'%');
+        out.push(HEX_UPPER[(b >> 4) as usize]);
+        out.push(HEX_UPPER[(b & 15) as usize]);
+    }
+}
+
+/// `url_encode(base64(data))` 的一步版：直接产出终态字节，不分配中间 base64 串。
+fn url_encode_base64(data: &[u8]) -> String {
+    let b64 = crate::config::B64;
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4 + data.len() / 16 + 8);
+    let (chunks, rem) = data.as_chunks::<3>();
+    for c in chunks {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32;
+        push_url_encoded(&mut out, b64[((n >> 18) & 63) as usize]);
+        push_url_encoded(&mut out, b64[((n >> 12) & 63) as usize]);
+        push_url_encoded(&mut out, b64[((n >> 6) & 63) as usize]);
+        push_url_encoded(&mut out, b64[(n & 63) as usize]);
+    }
+    if rem.len() == 1 {
+        let n = (rem[0] as u32) << 16;
+        push_url_encoded(&mut out, b64[((n >> 18) & 63) as usize]);
+        push_url_encoded(&mut out, b64[((n >> 12) & 63) as usize]);
+        push_url_encoded(&mut out, b'=');
+        push_url_encoded(&mut out, b'=');
+    } else if rem.len() == 2 {
+        let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+        push_url_encoded(&mut out, b64[((n >> 18) & 63) as usize]);
+        push_url_encoded(&mut out, b64[((n >> 12) & 63) as usize]);
+        push_url_encoded(&mut out, b64[((n >> 6) & 63) as usize]);
+        push_url_encoded(&mut out, b'=');
+    }
+    // SAFETY：百分号编码与 base64 字符都是 ASCII。
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
 /// 百分号编码（URL 和表单都用它）
 fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        if is_url_safe(b) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            // 不再为每个转义字节 format! 出一个小 String
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 15) as usize] as char);
         }
     }
     out
@@ -1301,6 +1373,50 @@ mod tests {
         assert!(e.contains("太大"), "{e}");
     }
 
+    /// 一步到位的 `image=` 编码必须和「先 base64 再 urlencode」逐字节一致，
+    /// 包括 `+` `/` `=` 的转义与末尾余 1/2 字节的 `=` 填充。
+    #[test]
+    fn url_encoded_base64_matches_two_step_encoding() {
+        let all: Vec<u8> = (0u8..=255).collect();
+        let cases: Vec<&[u8]> = vec![
+            b"",
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            b"\xfb\xff\xfe",
+            b"\x00\x01\x02\xff",
+            &all,
+        ];
+        for data in cases {
+            let two_step = url_encode(&crate::config::base64(data));
+            assert_eq!(url_encode_base64(data), two_step, "len={}", data.len());
+        }
+        // build_body 的整个表单串也得和旧拼法一致
+        for (sample, lang, accurate) in [
+            (&b"foo"[..], "CHN_ENG", false),
+            (&b"\xff\x00\xfe\x01"[..], "ENG", true),
+            (&all[..], "CHN", false),
+        ] {
+            let got = build_body(sample, lang, accurate);
+            assert!(got.starts_with(&format!("image={}", url_encode(&crate::config::base64(sample)))));
+            assert!(got.ends_with("&detect_direction=true&paragraph=true&probability=true"));
+        }
+    }
+
+    #[test]
+    fn base64_matches_standard_vectors() {
+        // 改动后的编码器先对一遍标准测试向量
+        assert_eq!(crate::config::base64(b""), "");
+        assert_eq!(crate::config::base64(b"f"), "Zg==");
+        assert_eq!(crate::config::base64(b"fo"), "Zm8=");
+        assert_eq!(crate::config::base64(b"foo"), "Zm9v");
+        assert_eq!(crate::config::base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(crate::config::base64(&[0xff, 0xff, 0xff]), "////");
+    }
+
     /// 空格清理规则（用户原话 v2）：只保留「单词与单词」「单词与中文」
     /// 之间的空格，其他的空格都要去掉。
     #[test]
@@ -1331,6 +1447,99 @@ mod tests {
         assert_eq!(clean_spaces("第一 行\nsecond line\n第 三 行"), "第一行\nsecond line\n第三行");
         // 已经干净的文本原样返回
         assert_eq!(clean_spaces("你好，世界。hello world"), "你好，世界。hello world");
+    }
+
+    /// 字节下标版 `clean_spaces` 必须与旧 `Vec<char>` 口径逐字节一致
+    /// （含多字节空白、全角字符、行首行尾空格等边界）。
+    #[test]
+    fn clean_spaces_byte_scan_matches_char_reference() {
+        fn reference(text: &str) -> String {
+            fn is_cjk(c: char) -> bool {
+                matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F)
+            }
+            fn is_word(c: char) -> bool {
+                c.is_ascii_alphanumeric()
+            }
+            fn is_space(c: char) -> bool {
+                c.is_whitespace() && c != '\n' && c != '\r'
+            }
+            fn run_back(chars: &[char], k: usize) -> usize {
+                let mut n = 0;
+                let mut i = k as isize;
+                while i >= 0 && is_word(chars[i as usize]) {
+                    n += 1;
+                    i -= 1;
+                }
+                n
+            }
+            fn run_fwd(chars: &[char], k: usize) -> usize {
+                let mut n = 0;
+                let mut i = k;
+                while i < chars.len() && is_word(chars[i]) {
+                    n += 1;
+                    i += 1;
+                }
+                n
+            }
+            fn keep(p: Option<char>, pn: usize, n: Option<char>, nn: usize) -> bool {
+                match (p, n) {
+                    (Some(p), Some(n)) => {
+                        let pw = is_word(p) && pn >= 2;
+                        let nw = is_word(n) && nn >= 2;
+                        (pw && nw) || (pw && is_cjk(n)) || (nw && is_cjk(p))
+                    }
+                    _ => true,
+                }
+            }
+            let chars: Vec<char> = text.chars().collect();
+            let mut out = String::with_capacity(text.len());
+            let mut i = 0;
+            while i < chars.len() {
+                if is_space(chars[i]) {
+                    let mut j = i;
+                    while j < chars.len() && is_space(chars[j]) {
+                        j += 1;
+                    }
+                    let prev = if i == 0 { None } else { Some(chars[i - 1]) };
+                    let next = chars.get(j).copied();
+                    let (pn, nn) = (
+                        if i == 0 { 0 } else { run_back(&chars, i - 1) },
+                        run_fwd(&chars, j),
+                    );
+                    if keep(prev, pn, next, nn) {
+                        out.extend(chars[i..j].iter().copied());
+                    }
+                    i = j;
+                } else {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            out
+        }
+        let samples = [
+            "",
+            " ",
+            "  leading and trailing  ",
+            "a b",
+            "ab cd",
+            "中 文",
+            "中文 A B",
+            "中文 AB 中文",
+            "AB 中文 CD 123 45",
+            "hello\u{3000}world",
+            "你好\u{00a0}世界",
+            "A\tB\u{2007}C",
+            "x\nA  B\n  y",
+            "😀 中文 😀",
+            "a😀 b\u{3000}c",
+            "U S B 接口 A 1 2 3 中文",
+            "word\u{202f}word",
+            "   \u{3000}\u{00a0}   ",
+        ];
+        for s in samples {
+            assert_eq!(clean_spaces(s), reference(s), "sample={s:?}");
+        }
     }
 
     /// 本地 OCR 全链路冒烟测试：拿真实样张（tools/_ocr-sample.png，内容见

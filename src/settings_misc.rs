@@ -324,7 +324,7 @@ pub(crate) fn is_prunable_backup(name: &str) -> bool {
 /// 以及目录里现有的备份文件（滚动备份 / WebDAV 同步前快照 / 导出的备份）
 /// 一次说清，设置页照着列出来就行。
 #[crate::t::command]
-fn backup_info() -> serde_json::Value {
+async fn backup_info() -> serde_json::Value {
     let (dir, is_custom) = cfg_with(|c| (config::backup_dir_of(c), !c.backup_dir.trim().is_empty()));
     let mut files: Vec<(String, u64, u64)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -409,7 +409,7 @@ fn open_backup_dir() {
 /// 备份本来就少（只有 1 个）、或者手头的备份全都超了 7 天时，宁可留个旧的，
 /// 也不能让用户一份备份都没有。删成功了才回报数量，前端照着提示。
 #[crate::t::command]
-fn clean_old_backups(days: u64) -> serde_json::Value {
+async fn clean_old_backups(days: u64) -> serde_json::Value {
     let dir = cfg_with(config::backup_dir_of);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

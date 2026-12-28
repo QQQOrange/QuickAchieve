@@ -172,7 +172,7 @@ mod selection;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -194,7 +194,7 @@ use hook::Ev;
  * 注册表用 `mod::cmd` 路径，命令签名与前端调用一字未改。 */
 mod export_cmds;
 mod update_cmds;
-use update_cmds::{UPDATE_BUSY, auto_check_on_start, quit_with_sync, update_restart};
+use update_cmds::{UPDATE_BUSY, auto_check_on_start, quit_with_sync, update_restart_impl};
 #[cfg(test)]
 use update_cmds::{update_payload};
 mod settings_misc;
@@ -371,6 +371,32 @@ fn lock_clip() -> std::sync::MutexGuard<'static, ()> {
         win::log("CLIP_LOCK 曾被毒化（持锁 thread panic 过），已自愈");
         g
     })
+}
+
+/// 剪贴板轮询（cliphist 用）：只在剪贴板空闲时读一次文本。
+///
+/// v3.0.9：以前 `cliphist::poll_once` 自己调 `clip::read_text_any_within(1)`，
+/// 既不拿 `CLIP_LOCK` 也不看 `DEFERRED`：
+///   · 取词时合成 Ctrl+C 写进去的选中文字会被当成"用户复制的"记进历史；
+///   · 延迟还原先 `EmptyClipboard` 再写回的那一瞬间会读到空 / 半截；
+///   · 反过来它开着剪贴板还会让 `restore` 的 `OpenClipboard` 重试失败。
+/// 现在：有待还原的快照一律不读；`try_lock` 拿不到锁（正忙）也不读。
+pub(crate) fn clipboard_poll_text() -> Option<String> {
+    if clip::deferred_pending() {
+        return None;
+    }
+    let _g = CLIP_LOCK.try_lock().ok()?;
+    clip::read_text_any_within(1)
+}
+
+/// 横条收起后的延迟还原 —— **持 `CLIP_LOCK`**。
+///
+/// v3.0.9：`clip::restore_deferred` 是在 `dismiss_bar` spawn 的后台线程里跑的，
+/// 之前没拿 `CLIP_LOCK`，会和正在进行的取词 / 合成复制抢剪贴板。现在由这里
+/// 包一层锁（重试预算在锁内，最多约 600ms；调用方本来就是后台线程）。
+pub(crate) fn restore_deferred_locked() {
+    let _g = lock_clip();
+    clip::restore_deferred();
 }
 
 /// BUSY 的 RAII 守卫。
@@ -640,6 +666,11 @@ fn theme_memo_fresh(at: u64, now: u64, ttl: u64) -> bool {
      * 的那份缓存会被判成"刚刚算过"，一直命中下去 —— 明暗就永远不再刷新了。
      * 这条是单测抓出来的（`主题缓存只在有效期内命中` 里"回绕一律当过期"那条）。 */
     at != u64::MAX && now >= at && now - at < ttl
+}
+
+/// 作废主题记忆（`reemit_theme_to_bar` 在主题设置变更后调用）。
+fn theme_memo_invalidate() {
+    THEME_MEMO_AT.store(u64::MAX, Ordering::Relaxed);
 }
 
 fn theme_memo_set(dark: bool) {
@@ -4192,7 +4223,8 @@ fn binwatch_tick() -> bool {
     win::log(&format!(
         "binwatch: 磁盘上是 {disk}，我在跑 {RUNTIME_VERSION} —— 自动交班重启"
     ));
-    update_restart();
+    // v3.0.9：`update_restart` 已是 async 命令壳，同步上下文走实现函数。
+    update_restart_impl();
     true
 }
 fn spawn_detector() {
@@ -4249,9 +4281,6 @@ fn spawn_detector() {
                  * 只在计数变化时记一行 —— `Ev::Down` 每次点击才走一次，不是热路径；
                  * 钩子回调里绝不能写日志（文件 I/O 会撞 300ms 超时）。 */
                 let mut last_dropped = 0u64;
-                /* 本次按下时指针是不是落在文字表面 —— 只用于"取词全失败也弹条"
-                 * 的兜底。见 `Ev::Down` 和 `win::text_surface_at` 的注释。 */
-                let mut down_text_surface = false;
                 /* v2.14.0：本次手势里"有没有按住 Ctrl"（按下 / 拖动 / 松手任一时刻）。
                  * 只在触发方式选 `ctrl` 时被消费，判据见 `Ev::Up` 那一段。 */
                 let mut sel_ctrl = false;
@@ -4263,9 +4292,8 @@ fn spawn_detector() {
 
             for ev in rx {
                 match ev {
-                    Ev::Down(x, y, t, ctrl, text_surface) => {
+                    Ev::Down(x, y, t, ctrl) => {
                         dragging = false;
-                        down_text_surface = text_surface;
                         /* v3.0.5：钩子有没有因为 channel 满而丢过事件？
                          * 有就记一行（只记变化，不刷屏）。丢事件意味着消费线程
                          * 卡了很久，用户侧会表现为"划词偶尔没反应"。 */
@@ -4321,10 +4349,8 @@ fn spawn_detector() {
                             }
                         }
                     }
-                    Ev::Up(x, y, t, ctrl) => {
+                    Ev::Up(x, y, t, ctrl, mdx, mdy) => {
                         let d = down.take();
-                        let text_surface = down_text_surface;
-                        down_text_surface = false;
                         /* v3.0.6：丢弃记账在这里也要做一遍。
                          *
                          * v3.0.5 只在 `Ev::Down` 里看一眼 `dropped_events()`，
@@ -4345,9 +4371,10 @@ fn spawn_detector() {
                         }
                         /* v3.0.5：`Ev::Move` 不再走 channel 了（钩子里用
                          * `fetch_max` 记最大位移，见 `hook.rs` 文件头）。
-                         * 这里一次性取走，判据与旧代码逐字等价：
+                         * v3.0.9：最大位移快照已随 `Ev::Up` 带来（钩子在 Up 入队前
+                         * 当场取走），这里直接读，不再去摸全局原子量 ——
+                         * 跨手势竞态因此消失。判据与旧代码逐字等价：
                          * 旧 `(x-dx).abs() > 4 || (y-dy).abs() > 4` → 新 `> 4`。 */
-                        let (mdx, mdy) = hook::take_move_max();
                         if mdx > 4 || mdy > 4 {
                             dragging = true;
                         }
@@ -4434,6 +4461,13 @@ fn spawn_detector() {
                             let dt = t.saturating_sub(stt);
                             let bo_end = is_bar_outer(x, y);
                             let bo_start = is_bar_outer(sx, sy);
+                            /* v3.0.9："起点是不是文字表面"从钩子回调里挪到这里现算
+                             * —— 钩子里做跨线程查询（`GetGUIThreadInfo` 等）会撞
+                             * 300ms `LowLevelHooksTimeout` 被系统静默摘钩。
+                             * 坐标仍是按下那一刻的 (sx, sy)，语义不变；它只用于
+                             * "取词全失败也弹条"的兜底。 */
+                            let text_surface =
+                                win::text_surface_at(sx, sy) || win::cursor_is_ibeam();
                             let ok_sel = text_surface || should_try_select(sx, sy);
                             /* v2.23.10：**跳过穿透浮层**再认"这次选词属于谁"。
                              *
@@ -4797,6 +4831,13 @@ pub(crate) fn icon_data_url_cached(path: &std::path::Path, file: &str) -> Option
     let bytes = std::fs::read(path).ok()?;
     let url = config::data_url(file, &bytes);
     if let Ok(mut g) = cache.lock() {
+        /* v3.0.9：**缓存必须有上限**。key 是文件名，用户每换一次图标 / 每改
+         * 一次文件名就多一条，旧的永不淘汰 —— 反复换图标的内存只涨不落。
+         * 到顶整批丢掉即可（纯缓存，重算的代价只是重新读盘 + base64）。 */
+        const ICON_CACHE_MAX: usize = 256;
+        if g.len() >= ICON_CACHE_MAX && !g.contains_key(file) {
+            g.clear();
+        }
         g.insert(file.to_string(), (mt, size, url.clone()));
     }
     Some(url)
@@ -4912,12 +4953,33 @@ pub(crate) fn broadcast() {
      * "没填"，`xxxSet` 从 true 翻成 false），所以顺序必须是
      * "先序列化 settings → 再 mask → 序列化 bar → 再 drop_heavy → 序列化其余"，
      * 每一步只走一遍。 */
-    let mut v = settings_view::config_view_of(&cfg_snapshot());
-    let json_settings = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
-    settings_view::mask_credentials(&mut v);
-    let json_bar = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
-    settings_view::drop_heavy(&mut v);
-    let json_lite = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+    /* v3.0.9：**先看有哪些窗口开着、再决定要建哪种形状**。
+     * 旧代码无论有没有窗口需要，都先把「全量视图」（扫 icons 目录 + 最多
+     * 6 MB 的 dirIcons）建出来并序列化三份 —— 用户只开了个翻译窗 / 只开着
+     * 托盘时也白干。现在：只有 settings 开着才建全量；只有 bar 开着才需要
+     * 「脱敏但保留重字段」；两者都没开就直接走 `config_view_lite`
+     * （完全不碰 icons 目录）。 */
+    let needs_settings = a.get_webview_window("settings").is_some();
+    let needs_bar = a.get_webview_window("bar").is_some();
+    let mut json_settings = String::new();
+    let mut json_bar = String::new();
+    let json_lite: String;
+    if needs_settings || needs_bar {
+        let mut v = settings_view::config_view_of(&cfg_snapshot());
+        if needs_settings {
+            json_settings = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+        }
+        // 之后的形状都要脱敏：bar 保留重字段，其余窗口一律 drop_heavy。
+        settings_view::mask_credentials(&mut v);
+        if needs_bar {
+            json_bar = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+        }
+        settings_view::drop_heavy(&mut v);
+        json_lite = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+    } else {
+        json_lite = serde_json::to_string(&settings_view::config_view_lite(&cfg_snapshot()))
+            .unwrap_or_else(|_| "null".into());
+    }
     let json_for = |label: &str| -> &str {
         if settings_view::label_wants_credentials(label) {
             &json_settings
@@ -4973,7 +5035,7 @@ pub(crate) fn diagnostics_text() -> String {
 /// 现查一次真实状态：注册表里是什么、指向谁、计划任务在不在、
 /// 有没有被任务管理器禁用。设置页打开 / 点「重新检查」时调。
 #[crate::t::command]
-fn autostart_state() -> Value {
+async fn autostart_state() -> Value {
     let desired = cfg_with(|c| c.auto_start);
     let mut st = crate::autostart::status();
     st.desired = desired;
@@ -4983,7 +5045,7 @@ fn autostart_state() -> Value {
 /// 「立即修复」：按当前配置重写启动项（需要提权就用计划任务），
 /// 返回最终状态。写失败不会假装成功 —— 前端拿 `active/error` 显示原因。
 #[crate::t::command]
-fn autostart_repair() -> Value {
+async fn autostart_repair() -> Value {
     let desired = cfg_with(|c| c.auto_start);
     let st = crate::autostart::apply(desired, autostart_wants_elevate());
     broadcast();
@@ -5264,7 +5326,7 @@ fn set_settings(pairs: Vec<(String, Value)>) {
 static LOCKED: AtomicBool = AtomicBool::new(false);
 
 /// 现在锁着吗？（所有"需要先解锁才能用"的入口都问这一句）
-fn app_locked() -> bool {
+pub(crate) fn app_locked() -> bool {
     LOCKED.load(Ordering::SeqCst)
 }
 
@@ -5492,6 +5554,9 @@ fn shutdown_common() {
      * 异步去抖（见 config::save_deferred）意味着最后一次改动可能还在槽里
      * 等 200ms 的窗口 —— 不 flush 就直接退进程，用户最后点的那个设置就丢了。 */
     crate::config::flush_saves();
+    /* v3.0.9：剪贴板历史改成去抖落盘（见 `cliphist::save_to_disk` 的注释），
+     * 退出前同步补一次，别把最后一条留在 300ms 的去抖窗口里。 */
+    crate::cliphist::flush_now();
     /* v3.0.7：退出前同步还掉"等横条收起再还原"的那份剪贴板快照。
      *
      * `dismiss_bar` 里这活儿已经挪到后台线程（见 `bar_lifecycle::dismiss_bar`
@@ -5541,6 +5606,10 @@ fn post_unlock_startup() {
 /// 横条还没唤起来过（没有锚点）也照发：那时候横条本来就看不见，
 /// 这次发的只是让「面板正开着」的场景立刻同步。
 fn reemit_theme_to_bar() {
+    /* v3.0.9：主题设置变了必须**先作废那 800ms 的记忆**再算 —— 否则用户刚
+     * 在设置里切了亮/暗，紧接着弹出横条读到的还是旧缓存，最坏要等 800ms
+     * 才"变过来"（旧注释把它当可接受代价，但这里明明可以立刻生效）。 */
+    theme_memo_invalidate();
     let theme = current_theme();
     let _ = app().emit_to("bar", "qs://theme", theme);
 }
@@ -6041,8 +6110,15 @@ fn stash_before_restore(why: &str) {
 /// 以前备份清单是**纯展示**：用户看得见 `config.auto(...)`，却没有任何入口
 /// 能把它恢复回来，只能去「导入配置」里翻文件对话框 —— 那正是"备份列表
 /// 摆在那儿却没用"的由来。
+/* v3.0.9：命令薄壳改成 async —— 内部要读盘 + 解密（Argon2id，几百毫秒）
+ * + 写盘 + 同步自启项，全在主线程上会冻界面。实现挪到 `_inner`，探针
+ * （同步上下文）照样能直接调。 */
 #[crate::t::command]
-fn restore_backup_file(name: String) -> Result<String, String> {
+async fn restore_backup_file(name: String) -> Result<String, String> {
+    restore_backup_file_inner(name)
+}
+
+fn restore_backup_file_inner(name: String) -> Result<String, String> {
     /* v2.23.20：**恢复要和云同步互斥**。
      *
      * 云上传/下载都在跑的时候如果又开始整份恢复，两边会各写一遍 config.json：
@@ -6974,22 +7050,91 @@ static OCR_CLOSE_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// 一条引擎结果缓存：(截图代次, 引擎名, 清理后文本, 原始文本, 引擎标签)。
 type OcrCacheEntry = (u64, String, String, String, String);
 static OCR_RESULT_CACHE: Mutex<Vec<OcrCacheEntry>> = Mutex::new(Vec::new());
+/// `ocr_parts` 的「按整理开关派生过的展示文本」缓存：(gen, eng, mask, cleaned)。
+/// 同一轮识别会有多帧推送（逐家补齐 / 整理按钮），原文没变、开关没变时
+/// 复用上次清理结果，不用每帧把每家原文重清一遍。
+static OCR_PARTS_CLEAN: Mutex<Vec<(u64, String, u32, String)>> = Mutex::new(Vec::new());
+
+fn clear_ocr_parts_clean() {
+    if let Ok(mut c) = OCR_PARTS_CLEAN.lock() {
+        c.clear();
+    }
+}
 
 /// 最近一次框选截下来的那张图（PNG 字节）。
 ///
 /// 用户要的是「上面图片、下面文字」的对照：框了哪块、认出了什么，一眼能对上。
 /// 所以截图不能在送进识别之后就丢掉，得留着给结果窗口显示。
-/// 存成 PNG 字节而不是 base64：base64 只在真正要发给前端时才编码一次，
+/// 存成 PNG/JPEG 字节而不是 base64：base64 只在真正要发给前端时才编码一次，
 /// 免得每次 push 事件都重新编一遍几 MB 的字符串。
-static OCR_LAST_PNG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// 用 `Arc` 共享：推进程推帧 / 重新识别 / 并行多引擎只加引用计数，不复制整份图。
+static OCR_LAST_PNG: OnceLock<Mutex<Arc<Vec<u8>>>> = OnceLock::new();
+
+/// 取 `OCR_LAST_PNG` 的锁（首次访问时初始化空图）。
+fn ocr_last_png() -> &'static Mutex<Arc<Vec<u8>>> {
+    OCR_LAST_PNG.get_or_init(|| Mutex::new(Arc::new(Vec::new())))
+}
 
 /// 把最近一次 OCR 的图包成 data URL。
 /// ⚠ 现在存的可能是 JPEG（提速后截图线程直接出 JPEG），老配置/老路径还可能是
 ///    PNG —— 靠魔数判断，别把 mime 写死，不然结果窗的图显示不出来。
 fn ocr_image_data_url(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
     let is_jpeg = bytes.len() > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
     let mime = if is_jpeg { "image/jpeg" } else { "image/png" };
-    format!("data:{mime};base64,{}", config::base64(bytes))
+    // 一次分配直接拼好前缀 + base64，不再先产出一份完整 base64 字符串再 format!
+    let mut out = Vec::with_capacity(24 + bytes.len().div_ceil(3) * 4);
+    out.extend_from_slice(b"data:");
+    out.extend_from_slice(mime.as_bytes());
+    out.extend_from_slice(b";base64,");
+    config::push_base64(bytes, &mut out);
+    // SAFETY：前缀与 base64 输出全是 ASCII。
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// 最近一次 OCR 图片的 data URL 缓存（只在图片变化时重新 base64）。
+///
+/// 同一次识别会推很多帧：多引擎逐家补齐、整理开关点一下推一次、窗口 ready 补推、
+/// 页面自己拉一次……每帧都把整张图重新 base64 + 组一份 1MB 级字符串纯属浪费。
+/// 图片本体变一次（截新图 / 清会话 / 演示图）就把版本号 +1，旧缓存自然作废。
+static OCR_LAST_IMG_URL: Mutex<Option<(u64, String)>> = Mutex::new(None);
+static OCR_LAST_PNG_VER: AtomicU64 = AtomicU64::new(0);
+/// 上一次经 `qs://ocr-result` 真把 image 推给结果页时的图片版本号。
+/// `u64::MAX` = 还没推过 / 页面刚就绪（下一次必须带图）。
+static OCR_IMG_PUSHED_VER: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// 最近一次 OCR 图片被写入 / 清空后调用：作废 data URL 缓存。
+fn invalidate_ocr_last_img_url() {
+    OCR_LAST_PNG_VER.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut g) = OCR_LAST_IMG_URL.lock() {
+        *g = None;
+    }
+}
+
+/// 取当前 OCR 图片的 data URL（有缓存用缓存）。调用方传的必须是 `OCR_LAST_PNG`
+/// 的快照；图片一变就会经 `invalidate_ocr_last_img_url` 作废旧缓存。
+fn cached_ocr_image_url(png: &[u8]) -> String {
+    if png.is_empty() {
+        return String::new();
+    }
+    let ver = OCR_LAST_PNG_VER.load(Ordering::SeqCst);
+    if let Ok(g) = OCR_LAST_IMG_URL.lock() {
+        if let Some((v, u)) = g.as_ref() {
+            if *v == ver {
+                return u.clone();
+            }
+        }
+    }
+    let url = ocr_image_data_url(png);
+    if let Ok(mut g) = OCR_LAST_IMG_URL.lock() {
+        // 算的这段时间里图片又换了 → 这份旧图的结果别写进缓存
+        if OCR_LAST_PNG_VER.load(Ordering::SeqCst) == ver {
+            *g = Some((ver, url.clone()));
+        }
+    }
+    url
 }
 
 /// 需要让用户知道的一句话（目前只有「高精度自动降级成标准版」这一种）。
@@ -7891,8 +8036,8 @@ fn trans_start(text: Option<String>, engine: Option<String>) {
         std::thread::spawn(focus_lock_window);
         return;
     }
-    let cfg = cfg_snapshot();
-    if !cfg.trans_enable {
+    let (trans_on, trans_target) = cfg_with(|c| (c.trans_enable, c.trans_target.clone()));
+    if !trans_on {
         // 按钮在关掉时本来就不渲染，这里只是兜住"前端缓存还没刷新"的那一瞬
         win::log("trans: 功能已关闭，忽略这次触发");
         return;
@@ -7901,7 +8046,7 @@ fn trans_start(text: Option<String>, engine: Option<String>) {
     set_trans_force_engine(engine);
     notify_feature("翻译");
     dismiss_bar();
-    open_trans_window(text.unwrap_or_default(), cfg.trans_target);
+    open_trans_window(text.unwrap_or_default(), trans_target);
 }
 
 /// 页面起来后问"这次要翻什么、默认翻成哪种语言、哪几家一起翻"。
@@ -8487,7 +8632,7 @@ fn push_ocr_state() {
         return;
     }
     let text = OCR_LAST.lock().map(|g| g.clone()).unwrap_or_default();
-    let png = OCR_LAST_PNG.lock().map(|g| g.clone()).unwrap_or_default();
+    let png = ocr_last_png().lock().map(|g| Arc::clone(&g)).unwrap_or_default();
     emit_ocr_result(&png, &text);
 }
 
@@ -8636,8 +8781,7 @@ fn img_start_flow_inner() {
         focus_lock_window();
         return;
     }
-    let cfg = cfg_snapshot();
-    if !cfg.img_enable {
+    if !cfg_with(|c| c.img_enable) {
         img_tell("识图搜索已在设置里关闭");
         return;
     }
@@ -10197,6 +10341,12 @@ fn cancel_region_flow() {
 #[crate::t::command]
 fn ocr_cancel() {
     win::log("ocr: cancelled");
+    /* v3.0.9：取消框选的同时**作废进行中的识别轮次**（代次 +1）。
+     * 以前这里只关遮罩：上一轮还在等网络的请求（最长 60s）回来之后照样
+     * 走 `emit_ocr_result` 弹结果窗 —— 用户明明按了 Esc 取消，过几秒却
+     * 又冒出一个结果窗。代次一变，`ocr_run_engines` 里那条
+     * `gen != OCR_PNG_GEN` 的校验就会把迟到结果丢掉（已有逻辑，不必另写）。 */
+    OCR_PNG_GEN.fetch_add(1, Ordering::SeqCst);
     cancel_region_flow();
 }
 
@@ -10608,6 +10758,8 @@ fn qr_percent_encode(s: &str) -> String {
 #[crate::t::command]
 fn ocr_ready() {
     show_after_ready("ocr");
+    // 页面（重新）加载完：之前推过的 image 它没收到/已丢掉，下一帧必须带图重推
+    OCR_IMG_PUSHED_VER.store(u64::MAX, Ordering::SeqCst);
     /* v2.14.1：页面首帧就绪 = 监听已经挂上，这里把**当前**状态补推一帧。
      *
      * 为什么需要：结果可能在窗口还在建的时候就出来了（本地引擎 20ms），
@@ -10685,13 +10837,13 @@ fn ocr_take_text() -> String {
 /// 页面 boot 完之后主动来拿一次，就不会因为错过事件而空着。
 #[crate::t::command]
 fn ocr_take_image() -> String {
-    OCR_LAST_PNG
+    ocr_last_png()
         .lock()
         .map(|g| {
             if g.is_empty() {
                 String::new()
             } else {
-                ocr_image_data_url(&g)
+                cached_ocr_image_url(&g)
             }
         })
         .unwrap_or_default()
@@ -10740,14 +10892,20 @@ fn close_ocr_window() {
 ///    谁最后写谁赢，另一个引擎的原文就丢了（去空格按钮的原料会张冠李戴）。
 ///    全局由调用方按「当前展示的那个引擎」统一填。
 fn run_ocr(png: &[u8], engine: &str) -> Result<(String, String, String), String> {
-    let cfg = cfg_snapshot();
-    let creds = ocr_creds(&cfg, engine);
+    // 窄读：只取这家引擎的凭据 + 语言/高精度两项，不整份克隆 Config
+    let (creds, lang, accurate) = cfg_with(|c| {
+        (
+            ocr_creds(c, engine),
+            c.ocr_lang.clone(),
+            c.ocr_accurate,
+        )
+    });
     let out = ocr_engines::recognize(
         engine,
         &creds,
         png,
-        &cfg.ocr_lang,
-        cfg.ocr_accurate,
+        &lang,
+        accurate,
         25,
         &ocr_engines::OcrUrls::default(),
     )?;
@@ -10765,16 +10923,15 @@ fn run_ocr(png: &[u8], engine: &str) -> Result<(String, String, String), String>
 
 /* ---------------- 多引擎的公共小工具（需求 2） ---------------- */
 
-/// 读一份配置快照；**测试环境（没有 Tauri app）返回默认配置**，不 panic。
+/// 当前配置下「这一轮计划跑哪几家」。测试环境（没有 Tauri app）用默认配置。
 ///
-/// 为什么需要它：combined_text / ocr_parts 这类纯函数现在要看"并行的是哪两家
-/// 引擎"（需求 2 之前是写死的 windows+baidu），而它们在单测里也会被调用 ——
-/// cfg_snapshot() 依赖全局 APP，单测里没有，会直接 panic。
-fn cfg_snapshot_or_default() -> Config {
+/// 窄读：只需引擎计划相关字段，不必把整份配置（含收藏夹图片 dataURL）
+/// 克隆出来 —— 这个函数在每次 OCR 推帧 / 重算拼接文本时都会调用。
+fn ocr_engine_plan_now() -> Vec<String> {
     if APP.get().is_none() {
-        return Config::default();
+        return ocr_engine_plan(&Config::default());
     }
-    cfg_snapshot()
+    cfg_with(ocr_engine_plan)
 }
 
 /// 某家引擎的凭据。
@@ -11251,6 +11408,8 @@ fn ocr_cached(gen: u64, eng: &str) -> bool {
 /// #134 之前这里还会在「高精度被自动降级」时返回一句提示；现在不降级了，
 /// 没有什么可提示的，直接收进缓存即可。
 fn store_engine_result(gen: u64, eng: &str, cleaned: &str, raw: &str, label: &str) {
+    // 原文可能被替换（显式重识别），派生缓存整体作废，下次推送重新清一遍
+    clear_ocr_parts_clean();
     if let Ok(mut cache) = OCR_RESULT_CACHE.lock() {
         // 新截图 = 旧代次的结果全部作废；同代同引擎只留最新一条
         cache.retain(|e| e.0 == gen && e.1 != eng);
@@ -11277,8 +11436,9 @@ fn store_engine_result(gen: u64, eng: &str, cleaned: &str, raw: &str, label: &st
 /// ⚠ r47：只拼**配置里真正参与的那几家**（`ocr_engine_plan`）。老实现固定
 ///   拼"本地 + 在线那家"，于是关掉并行之后结果窗里仍会冒出一段"本地识别"。
 fn combined_text(gen: u64) -> Option<String> {
+    let plan = ocr_engine_plan_now();
     let cache = OCR_RESULT_CACHE.lock().ok()?;
-    combined_from(&ocr_engine_plan(&cfg_snapshot_or_default()), gen, &cache)
+    combined_from(&plan, gen, &cache)
 }
 
 /// `combined_text` 的**纯函数版**：名单和缓存都由调用方给。
@@ -11313,16 +11473,33 @@ fn combined_from(
 /// 不用再调后端、更不用重新识别（用户要的就是「切过去直接看到已有结果」）。
 fn ocr_parts(gen: u64) -> Vec<serde_json::Value> {
     let mut out: Vec<serde_json::Value> = Vec::new();
+    let plan = ocr_engine_plan_now();
+    // 整理开关在取缓存锁之前先读好，避免持缓存锁时再去等配置锁；也避免
+    // 每家引擎各读一次开关
+    let mask = clean_mask_now();
+    let Ok(mut derived) = OCR_PARTS_CLEAN.lock() else {
+        return out;
+    };
     let Ok(cache) = OCR_RESULT_CACHE.lock() else {
         return out;
     };
-    for eng in ocr_engine_plan(&cfg_snapshot_or_default()) {
+    // 只保留当前代 / 当前开关的派生结果，旧条目顺手清掉
+    derived.retain(|x| x.0 == gen && x.2 == mask);
+    for eng in plan {
         let eng = eng.as_str();
         if let Some(e) = cache.iter().find(|e| e.0 == gen && e.1 == eng) {
+            let text = match derived.iter().position(|x| x.1 == eng) {
+                Some(i) => derived[i].3.clone(),
+                None => {
+                    let t = clean_text(&e.3, mask);
+                    derived.push((gen, eng.to_string(), mask, t.clone()));
+                    t
+                }
+            };
             out.push(json!({
                 "eng": eng,
                 "label": engine_display(eng),
-                "text": clean_now(&e.3),
+                "text": text,
             }));
         }
     }
@@ -11342,12 +11519,14 @@ fn clear_ocr_session() {
     if let Ok(mut g) = OCR_LAST_RAW.lock() {
         g.clear();
     }
-    if let Ok(mut g) = OCR_LAST_PNG.lock() {
-        g.clear();
+    if let Ok(mut g) = ocr_last_png().lock() {
+        *g = Arc::new(Vec::new());
     }
+    invalidate_ocr_last_img_url();
     if let Ok(mut c) = OCR_RESULT_CACHE.lock() {
         c.clear();
     }
+    clear_ocr_parts_clean();
     clear_ocr_note();
     OCR_PNG_GEN.fetch_add(1, Ordering::SeqCst);
     win::log("ocr: 结果窗已关闭，本轮识别数据（文本/截图/引擎缓存/提示）已全部清空");
@@ -11376,7 +11555,7 @@ fn clear_ocr_session() {
 ///    不会串到新图上。
 fn ocr_run_engines<F>(
     gen: u64,
-    png: &[u8],
+    png: &Arc<Vec<u8>>,
     engines: &[String],
     mut notes: Vec<String>,
     mut on_update: F,
@@ -11384,7 +11563,8 @@ fn ocr_run_engines<F>(
 where
     F: FnMut(&str, bool, &[String]),
 {
-    let shared = std::sync::Arc::new(png.to_vec());
+    // 直接共享调用方手里那份 `Arc<Vec<u8>>`：不再 to_vec 复制整张图
+    let shared = Arc::clone(png);
     let (tx, rx) =
         std::sync::mpsc::channel::<(String, Result<(String, String, String), String>)>();
     for eng in engines {
@@ -11488,7 +11668,12 @@ where
 /// 保证图片/文字/提示三件套的打包方式永远一致。
 fn emit_ocr_result(png: &[u8], text: &str) {
     let Some(a) = APP.get().cloned() else { return };
-    let img = ocr_image_data_url(png);
+    // 同一张图会推很多帧（多引擎补齐 / 整理开关 / ready 补推）：image 字段只在
+    // 图片变过（或页面刚就绪/重载）那一帧带，其余帧不带 —— 少则省掉一次整图
+    // base64，更主要是省掉每次推送经 IPC 传一份 1MB 级的 base64 字符串。
+    let ver = OCR_LAST_PNG_VER.load(Ordering::SeqCst);
+    let seen = OCR_IMG_PUSHED_VER.load(Ordering::SeqCst);
+    let need_img = seen != ver;
     let note = OCR_NOTE
         .lock()
         .map(|mut n| {
@@ -11500,16 +11685,26 @@ fn emit_ocr_result(png: &[u8], text: &str) {
     let note = if note.is_empty() { None } else { Some(note) };
     // 分段结果：结果页靠它做「仅本地 / 仅百度 / 两者都看」，切换纯前端完成
     let parts = ocr_parts(OCR_PNG_GEN.load(Ordering::SeqCst));
-    // 图片 + 文字 + 提示 + 分段一起发回；老的纯文字通道也补一次，双保险。
-    let _ = a.emit_to("ocr", "qs://ocr-result", json!({
+    let mut payload = json!({
         "text": text.to_string(),
-        "image": img,
         "note": note,
         "parts": parts,
         // v2.11.2：这一轮**计划**跑哪几家。parts 只含真出结果的引擎，
         // 全失败时为空 —— 界面靠这个字段才不会退回"配置里的默认引擎"。
         "plan": ocr_round_plan(),
-    }));
+    });
+    if need_img {
+        payload["image"] = serde_json::Value::String(cached_ocr_image_url(png));
+    }
+    // 页面侧：没带 image 字段就保留原图不动（见 ui/ocr.html 的 qs://ocr-result）
+    if a.emit_to("ocr", "qs://ocr-result", payload).is_ok() && need_img {
+        let _ = OCR_IMG_PUSHED_VER.compare_exchange(
+            seen,
+            ver,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
     let _ = a.emit_to("ocr", "qs://ocr-text", text.to_string());
 }
 
@@ -11561,8 +11756,8 @@ fn rescan_ocr(engine: Option<String>) -> Result<String, String> {
     if !creds_ready(&cfg, &eng) {
         return Err(format!("还没配{}的凭据", engine_display(&eng)));
     }
-    let png = match OCR_LAST_PNG.lock() {
-        Ok(g) if !g.is_empty() => g.clone(),
+    let png = match ocr_last_png().lock() {
+        Ok(g) if !g.is_empty() => Arc::clone(&g),
         _ => return Err("没有可以重新识别的图，去框选一次吧".into()),
     };
     let gen = OCR_PNG_GEN.load(Ordering::SeqCst);
@@ -11572,6 +11767,7 @@ fn rescan_ocr(engine: Option<String>) -> Result<String, String> {
         if let Ok(mut cache) = OCR_RESULT_CACHE.lock() {
             cache.retain(|e| !(e.0 == gen && e.1 == eng));
         }
+        clear_ocr_parts_clean();
     }
 
     // ---- 缓存命中：同一张图 + 同一个引擎已经认过 → 直接回放 ----
@@ -11624,8 +11820,8 @@ fn rescan_ocr(engine: Option<String>) -> Result<String, String> {
 /// `ocr_enable` 由唯一调用方 `rescan_ocr` 先检查过，这里不重复。
 fn rescan_ocr_multi(engine: Option<String>) -> Result<String, String> {
     let cfg = cfg_snapshot();
-    let png = match OCR_LAST_PNG.lock() {
-        Ok(g) if !g.is_empty() => g.clone(),
+    let png = match ocr_last_png().lock() {
+        Ok(g) if !g.is_empty() => Arc::clone(&g),
         _ => return Err("没有可以重新识别的图，去框选一次吧".into()),
     };
     let gen = OCR_PNG_GEN.load(Ordering::SeqCst);
@@ -11648,6 +11844,7 @@ fn rescan_ocr_multi(engine: Option<String>) -> Result<String, String> {
         if let Ok(mut cache) = OCR_RESULT_CACHE.lock() {
             cache.retain(|e| e.0 != gen);
         }
+        clear_ocr_parts_clean();
     }
 
     let mut notes: Vec<String> = Vec::new();
@@ -11816,10 +12013,10 @@ fn ocr_reclean(mode: String, on: Option<bool>) -> Result<serde_json::Value, Stri
     if let Ok(mut g) = OCR_LAST.lock() {
         *g = text.clone();
     }
-    let png = match OCR_LAST_PNG.lock() {
-        Ok(g) if !g.is_empty() => g.clone(),
-        _ => Vec::new(),
-    };
+    let png = ocr_last_png()
+        .lock()
+        .map(|g| Arc::clone(&g))
+        .unwrap_or_default();
     emit_ocr_result(&png, &text);
     win::log(&format!(
         "ocr_reclean({mode}, on={on:?})：开关={m:#07b} → {} 字",
@@ -12316,7 +12513,7 @@ fn region_action(action: String, x: f64, y: f64, w: f64, h: f64, dpr: f64) {
              * 于是"设置里关掉 OCR / 识图，但从万能框选的动作条点「识别」"
              * 照样跑一遍（在线引擎还可能计费）。等于给关掉的功能留了后门。
              * 前端现在也不画那颗按钮（见 region.html 的 featOn），这里是第二道。 */
-            if !cfg_snapshot().img_enable {
+            if !cfg_with(|c| c.img_enable) {
                 win::log("region_action: 识图功能已关闭，直接退出框选");
                 close_window("region");
                 ui_say("识图搜索已在设置里关闭（设置 → 附加功能 → 识图）", 3000);
@@ -12336,7 +12533,7 @@ fn region_action(action: String, x: f64, y: f64, w: f64, h: f64, dpr: f64) {
                 ));
             }
             /* v2.23.4：识别关着同理（见 Img 分支的注释）。 */
-            if !cfg_snapshot().ocr_enable {
+            if !cfg_with(|c| c.ocr_enable) {
                 win::log("region_action: 文字识别已关闭，直接退出框选");
                 close_window("region");
                 ui_say("文字识别已在设置里关闭（设置 → 文字识别）", 3000);
@@ -12401,7 +12598,7 @@ fn region_translate(x: f64, y: f64, w: f64, h: f64, dpr: f64) {
      * 「框选后可调整」时出现，但只要出现就仍然是 5 个全画。）
      * 以前会先白跑一次 OCR（几秒、可能计费），
      * 到 trans_start 里才 `return`，用户看到的是"识别完了然后什么都没有"。 */
-    if !cfg_snapshot().trans_enable {
+    if !cfg_with(|c| c.trans_enable) {
         win::log("region_trans: 翻译功能已关闭，直接退出框选");
         close_window("region");
         ui_say("翻译功能已在设置里关闭（设置 → 附加功能 → 翻译）", 3000);
@@ -12448,8 +12645,7 @@ fn region_translate(x: f64, y: f64, w: f64, h: f64, dpr: f64) {
         }
         let png = cur.into_inner();
 
-        let cfg = cfg_snapshot();
-        let (plan, fell_back) = ocr_plan_with_local_fallback(&cfg);
+        let (plan, fell_back) = cfg_with(ocr_plan_with_local_fallback);
         let engine = plan.first().cloned().unwrap_or_else(|| "windows".to_string());
         if fell_back {
             win::log("trans-region: 名单里的引擎缺凭据，这一轮临时用本地识别");
@@ -12571,11 +12767,22 @@ fn ocr_region(x: f64, y: f64, w: f64, h: f64, dpr: f64) {
         // 这种固定等待能省一点是一点（多了白等，少了会把遮罩截进去）。
         std::thread::sleep(Duration::from_millis(50));
 
-        let cfg = cfg_snapshot();
+        // 窄读：只要这一轮的参与名单 + 兜底标志 + 默认引擎，不整份克隆 Config
+        let (run, fell_back, default_engine) = cfg_with(|c| {
+            let (run, fell_back) = ocr_plan_with_local_fallback(c);
+            (run, fell_back, c.ocr_engine.clone())
+        });
+        /* v2.11.2：把这一轮的**计划**记下来，结果页按它画"参与名单" ——
+         * parts 只有真出结果的引擎，全失败时是空的，不能让界面退回配置默认值。 */
+        set_ocr_round_plan(&run);
+        if fell_back {
+            win::log("ocr: 这一轮名单里全是缺凭据的引擎，已临时补上本地识别");
+        }
         let Some((cw, ch, pixels)) = win::grab_region(px, py, pw, ph) else {
             ocr_tell("截图失败，再框一次试试", true);
             return;
-        };        let Some(img) = image::RgbaImage::from_raw(cw, ch, pixels) else {
+        };
+        let Some(img) = image::RgbaImage::from_raw(cw, ch, pixels) else {
             ocr_tell("截图数据异常", true);
             return;
         };
@@ -12590,19 +12797,6 @@ fn ocr_region(x: f64, y: f64, w: f64, h: f64, dpr: f64) {
         // 本地 OCR 走 CPU，太大的图会明显变慢 —— 用更小的上限（见 LOCAL_MAX_SIDE）。
         // 并行模式下本地引擎也要跑，缩放基准按它来（2600 也在百度 4096 的
         // 限度内，一张缩放后的图两个引擎共用）。
-        // 参与名单：**默认引擎** + 「同时识别」里勾的其它几家（r47）。
-        //
-        // ⚠ 必须走 `ocr_plan_with_local_fallback`，不能直接 `ocr_engine_plan`：
-        //   放行判断（ocr_start_flow）用的是带兜底的那版，识别用的却是这里的名单 ——
-        //   用户没配百度密钥时就会出现「能框选、框完必然失败」的死路。
-        //   两边用同一个函数，兜底才真的落在这一轮上。
-        let (run, fell_back) = ocr_plan_with_local_fallback(&cfg);
-        /* v2.11.2：把这一轮的**计划**记下来，结果页按它画"参与名单" ——
-         * parts 只有真出结果的引擎，全失败时是空的，不能让界面退回配置默认值。 */
-        set_ocr_round_plan(&run);
-        if fell_back {
-            win::log("ocr: 这一轮名单里全是缺凭据的引擎，已临时补上本地识别");
-        }
         // ⚠ 缩放基准：名单里有本地（走 CPU、图太大会明显变慢）就按 LOCAL_MAX_SIDE，
         //   否则按百度的上限。一张缩放后的图所有引擎共用。
         let max_side = if run.iter().any(|e| e == "windows") {
@@ -12634,14 +12828,16 @@ fn ocr_region(x: f64, y: f64, w: f64, h: f64, dpr: f64) {
             ocr_say(format!("图片编码失败：{e}"));
             return;
         }
-        let png = cursor.into_inner();
+        let png = Arc::new(cursor.into_inner());
         win::log(&format!("ocr: jpeg {} KB", png.len() / 1024));
 
         // 这张图留着 —— 结果窗口要显示「上面图片、下面文字」的对照。
         // 就算接下来识别失败也留着：用户能看到自己框的是哪块，比干等一句话强。
-        if let Ok(mut g) = OCR_LAST_PNG.lock() {
-            *g = png.clone();
+        if let Ok(mut g) = ocr_last_png().lock() {
+            *g = Arc::clone(&png);
         }
+        // 新图 → 旧的 data URL 缓存必须作废（否则结果窗还显示上一张）
+        invalidate_ocr_last_img_url();
         // 新图 → 代次 +1（顺手取新值，下面的缓存/拼接都按它来），
         // 引擎结果缓存整体作废（绝不能拿上一张图的结果来用）
         let gen = OCR_PNG_GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -12660,7 +12856,7 @@ fn ocr_region(x: f64, y: f64, w: f64, h: f64, dpr: f64) {
             let mut engines: Vec<String> = Vec::new();
             let mut notes: Vec<String> = Vec::new();
             for e in &run {
-                if creds_ready(&cfg, e) {
+                if cfg_with(|c| creds_ready(c, e)) {
                     engines.push(e.clone());
                 } else {
                     // 凭据不齐就不硬跑它了（白等一次网络失败），但要说清楚为什么少一段
@@ -12741,7 +12937,7 @@ fn ocr_region(x: f64, y: f64, w: f64, h: f64, dpr: f64) {
         let ocr_engine = run
             .first()
             .cloned()
-            .unwrap_or_else(|| cfg.ocr_engine.clone());
+            .unwrap_or(default_engine);
         /* v2.13.3：单引擎也走同一套"运行中"反馈 —— 但只在**这家可能慢**时提前开窗：
          * 本地识别 200ms 就回来，为它先弹一个空窗口纯属闪烁；在线引擎要点网络，
          * 那几秒没有任何提示才是用户抱怨的那个"等了半天不知道在干嘛"。 */
@@ -13868,7 +14064,7 @@ fn main() {
             dir.display(),
             dir.join(&name).is_file()
         ));
-        match restore_backup_file(name.clone()) {
+        match restore_backup_file_inner(name.clone()) {
             Ok(n) => println!("OK={n}"),
             Err(e) => println!("ERR={e}"),
         }
@@ -14684,6 +14880,11 @@ fn main() {
             let handle = app.handle().clone();
             let _ = APP.set(handle.clone());
 
+            /* v3.0.9：建横条窗**之前**的前台窗口。建完要对账一次 ——
+             * WebView2 初始化会把前台记到横条窗头上，得还给用户原来的窗口
+             * （见下面 `bar: 建窗后前台被横条窗占走了` 那段）。 */
+            let fg_before_bar = win::foreground_window();
+
             // ---- 创建横条窗口（放在这里而不是 tauri.conf.json，方便用环境变量做二分诊断）----
             if let Err(e) = build_bar_window(app) {
                 win::log(&format!("create bar window failed: {e}"));
@@ -14703,13 +14904,10 @@ fn main() {
                  * 但任务栏上那个幽灵按钮（见 `win::force_tool_window` 的注释）
                  * 右键「关闭窗口」可以 —— 这正是用户报的"把那个窗口点掉就废了"。
                  *
-                 * ⚠ 为什么挂在**窗口自己**身上、而不是 `.on_window_event()` 那个
-                 *   全局回调：本项目的 `t.rs` 里 `BUILDER_WIN_EVENT` **只 set、
-                 *   没有任何 read 点**（全仓 grep 只有两处，都是 t.rs 里的定义与
-                 *   赋值）。也就是说 `Builder::on_window_event` 目前是**死代码**，
-                 *   挂在那里根本不会执行。（顺带说明：`lock` / `settings` 两页
-                 *   在那段死代码里写的"关不掉"，其实也一直没生效 —— 这属于另一个
-                 *   待修问题，本次不动，免得把窗管主链路一起改坏。）
+                 * 为什么挂在**窗口自己**身上（逐窗口监听）也有讲究：v3.0.9 起
+                 * t.rs 的 `BUILDER_WIN_EVENT` 已经被真正调用（见
+                 * `handle_window_event` 里那段说明），全局回调里也管 lock /
+                 * settings 两页的关闭。横条这条单独挂在窗口上，两条路互不依赖。
                  *
                  * 真退出仍走托盘「退出」→ `quit_with_sync` → `app().exit()`，
                  * 不经过这条路径，所以拦下来不会挡住正常退出。 */
@@ -14732,6 +14930,46 @@ fn main() {
                     }
                     if !win::test_escape_flag("QS_STATIC_POS") {
                         let _ = w.set_position(crate::t::PhysicalPosition::new(OFFSCREEN, OFFSCREEN));
+                    }
+                    /* v3.0.9：**建完横条窗，把前台还给用户原来的窗口**。
+                     *
+                     * 用户反馈：软件刚启动时网格快捷键（`ctrl+alt+shift+h`）怎么按都没反应，
+                     * 要先用鼠标在别的软件里选一次字、横条弹过之后才灵；偶尔刚启动也能用。
+                     *
+                     * 根因：横条窗以 `.visible(true)` 建出来，tao 显示它时用的是
+                     * `SW_SHOWNOACTIVATE`，但**紧接着 WebView2 初始化会把焦点/前台记到
+                     * 横条窗头上**（`trigger_allowed` 的注释早记过这个现象）。而低级键盘
+                     * 钩子收不到"发往本进程窗口"的按键（见 `grid_trigger_from_ui` 与
+                     * `ui/settings.js` 的实测说明）—— 于是启动后前台一直是这个屏外的横条窗：
+                     * 快捷键全被路由给它、钩子零事件、日志一行都没有；用户在别的程序里点一下
+                     * （划词），前台回到那个程序，钩子才重新收得到键。"偶尔能用"就是启动后
+                     * 前台恰好没被我们占走的时候（如开机自启、用户已先点过别处）。
+                     *
+                     * 这里对账：前台确实被横条窗占了、而建窗前有可用的外部前台 → 还回去，
+                     * 并落一行日志（下次排查一眼能看出当时前台是谁）。 */
+                    let fg_now = win::foreground_window();
+                    if fg_now == hwnd {
+                        let prev_ok = !fg_before_bar.0.is_null()
+                            && fg_before_bar != hwnd
+                            && win::window_pid(fg_before_bar) != std::process::id();
+                        win::log(&format!(
+                            "bar: 建窗后前台被横条窗占走了（原前台 hwnd={:#x} 可归还={prev_ok}）→ {}",
+                            fg_before_bar.0 as isize,
+                            if prev_ok { "归还给原前台" } else { "没有外部前台可还" }
+                        ));
+                        if prev_ok {
+                            win::force_foreground(fg_before_bar);
+                            win::log(&format!(
+                                "bar: 归还后前台 hwnd={:#x}",
+                                win::foreground_window().0 as isize
+                            ));
+                        }
+                    } else {
+                        win::log(&format!(
+                            "bar: 建窗后前台未被占（now={:#x} before={:#x}）",
+                            fg_now.0 as isize,
+                            fg_before_bar.0 as isize
+                        ));
                     }
                     win::log(&format!("bar hwnd = {:#x}, admin = {}", addr, win::is_admin()));
                 }
@@ -14769,7 +15007,8 @@ fn main() {
              * 现在第一次运行会：① 托盘弹个气泡，把三个最常用的操作说清楚；
              * ② 顺手打开设置窗口，让用户至少看到"它确实起来了"，也能当场配引擎。
              * 只做这一次（FIRST_RUN 用完即清），之后启动安静如常。 */
-            if FIRST_RUN.swap(false, Ordering::SeqCst) {
+            let first_run = FIRST_RUN.swap(false, Ordering::SeqCst);
+            if first_run {
                 /* v2.23.117：开机自启拉起的实例**不要**弹引导、也**不要**开设置窗。
                  *
                  * 那条路的用户场景是"刚登录 Windows、人可能还没坐到电脑前"：
@@ -14912,9 +15151,10 @@ fn main() {
                          官网 https://example.com/docs 和 www.test.org/b 都可打开"
                             .to_string()
                     });
-                    if let Ok(mut g) = OCR_LAST_PNG.lock() {
-                        *g = demo_png();
+                    if let Ok(mut g) = ocr_last_png().lock() {
+                        *g = Arc::new(demo_png());
                     }
+                    invalidate_ocr_last_img_url();
                     open_ocr_window(text);
                 });
             }
@@ -15058,6 +15298,35 @@ fn main() {
                 auto_check_on_start();
             }
             win::log("hooks + tray ready");
+
+            /* v3.0.9：**每次启动**弹一条 Windows 系统通知，明确告诉用户"已经启动好了"。
+             *
+             * 为什么不用应用内 toast：用户这次要的是"系统弹窗"，托盘已挂上，
+             * 走 `Shell_NotifyIconW(NIF_INFO)` 就是 Win10/11 的原生通知。
+             * 不受 `notify_feature` / 60 秒节流约束 —— 那条是"功能使用提示"，不是启动提示。
+             * 隔离/压测实例不发（免得探针、压测时弹通知干扰）；全新安装且马上会
+             * 弹引导 + 开设置窗时也不重复发（开机自启被跳过的仍发）。
+             * 若 Shell 明确返回失败（登录初期通知区未就绪），退回应用内提示兜底。 */
+            let startup_balloon = !is_isolated_instance()
+                && stress.is_none()
+                && !(first_run && !win::BOOT_START.load(Ordering::SeqCst));
+            if startup_balloon {
+                let balloon_ok = crate::trayhost::balloon(
+                    "Quick Achieve 已启动",
+                    "软件已在后台运行：选中文字弹出横条；双击托盘图标打开设置",
+                );
+                win::log(&format!(
+                    "startup: 系统启动通知{}",
+                    if balloon_ok { "已发出" } else { "发送失败，改用应用内提示" }
+                ));
+                if !balloon_ok {
+                    crate::toast::show(
+                        &handle,
+                        "Quick Achieve 已启动 · 已在后台运行（选中文字弹出横条，双击托盘图标打开设置）",
+                        4000,
+                    );
+                }
+            }
 
             // ---- 内存泄漏压测：反复显示/隐藏横条，观察资源是否单调上涨 ----
             if let Some(n) = stress {
@@ -19619,6 +19888,115 @@ mod tests {
             bad.is_empty(),
             "同步命令跑在主线程上，里面不许 sleep / 阻塞打开：{bad:?} —— \
              要等就 std::thread::spawn 出去（见 fire_hotkey_engine / open_trans_window 的注释）"
+        );
+    }
+
+    /// v3.0.9：**别的模块里的同步命令也不许在主线程上阻塞**。
+    ///
+    /// 原来那条守卫只扫 `main.rs`（`include_str!("main.rs")`），于是
+    /// `update_cmds.rs` 里的 `verify_github_token` / `github_rate_state`
+    /// （同步 `ureq`，最长 15 秒）、`update_restart`（`recv_timeout(6s)`）、
+    /// `settings_misc.rs` 的 `backup_info` / `clean_old_backups`（扫目录 / 删文件）
+    /// 全在雷达之外。这里对"定义了命令的其它模块"再做同一套检查，并把
+    /// 网络 / 进程 / 磁盘这类阻塞调用也列入（白名单只收确属几十毫秒的）。
+    #[test]
+    fn other_modules_sync_commands_must_not_block_the_main_thread() {
+        const FILES: &[(&str, &str)] = &[
+            ("update_cmds.rs", include_str!("update_cmds.rs")),
+            ("settings_misc.rs", include_str!("settings_misc.rs")),
+            ("export_cmds.rs", include_str!("export_cmds.rs")),
+            ("fav_cmds.rs", include_str!("fav_cmds.rs")),
+            ("icon_cmds.rs", include_str!("icon_cmds.rs")),
+            ("img_tools.rs", include_str!("img_tools.rs")),
+            ("shortcuts.rs", include_str!("shortcuts.rs")),
+            ("ai_matting_cmds.rs", include_str!("ai_matting_cmds.rs")),
+            ("bar_items.rs", include_str!("bar_items.rs")),
+            ("custom_engines.rs", include_str!("custom_engines.rs")),
+            ("backupdiff.rs", include_str!("backupdiff.rs")),
+        ];
+        // 阻塞特征：睡眠 / 同步网络 / 等子进程 / 无超时的 channel 等待 / 同步读盘
+        const BLOCKERS: &[&str] = &[
+            "thread::sleep",
+            "recv_timeout",
+            "ureq::",
+            "Command::new",
+            "run_hidden(",
+            "read_to_string(",
+            "std::fs::read(",
+        ];
+        // 白名单：文件对话框的同步等待 —— rfd 必须在主线程弹，等的是用户点确定。
+        const EXEMPT: &[&str] = &[
+            "pick_backup_dir",
+            "pick_icon",
+            "pick_app_at",
+            "pick_app_path_at",
+            // 和 main.rs 那条守卫同一份白名单：fav_send 里是刻意的几十毫秒等待
+            "fav_send",
+        ];
+        let mut bad: Vec<String> = Vec::new();
+        for (file, src) in FILES {
+            let lines: Vec<&str> = src.lines().collect();
+            let test_start = lines
+                .iter()
+                .position(|l| l.trim() == "#[cfg(test)]")
+                .unwrap_or(lines.len());
+            let mut i = 0;
+            while i < test_start {
+                if lines[i].trim() != "#[crate::t::command]" {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < test_start {
+                    let t = lines[j].trim();
+                    if t.starts_with("#[") || t.starts_with("//") || t.is_empty() {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let sig = lines.get(j).copied().unwrap_or("").trim_start();
+                if !sig.starts_with("fn ") {
+                    i = j.max(i + 1);
+                    continue;
+                }
+                let name = sig
+                    .split("fn ")
+                    .nth(1)
+                    .and_then(|x| x.split('(').next())
+                    .unwrap_or("?")
+                    .trim()
+                    .to_string();
+                // 函数体：从签名行到下一个顶格 `}`（这些文件里的命令都是顶层函数）
+                let mut k = j;
+                while k < test_start && lines[k] != "}" {
+                    k += 1;
+                }
+                if !EXEMPT.contains(&name.as_str()) && !name.starts_with("__probe") {
+                    for (off, l) in lines[j..k.min(test_start)].iter().enumerate() {
+                        let t = l.trim_start();
+                        if t.starts_with("//") || t.starts_with("*") || t.starts_with("/*") {
+                            continue;
+                        }
+                        if BLOCKERS.iter().any(|b| l.contains(b)) {
+                            let abs = j + off;
+                            // 睡 / 等待在 spawn 出来的线程里就没事
+                            let lo = abs.saturating_sub(60);
+                            if lines[lo..=abs].join("\n").contains("std::thread::spawn")
+                                || lines[lo..=abs].join("\n").contains("run_on_main_thread")
+                            {
+                                continue;
+                            }
+                            bad.push(format!("{file}:{name}（第 {} 行）", abs + 1));
+                        }
+                    }
+                }
+                i = k.max(i + 1);
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "这些同步命令跑在主线程上，里面有阻塞调用：{bad:?} —— 改成 async fn（会被丢到工作线程）"
         );
     }
 

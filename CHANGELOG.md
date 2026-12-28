@@ -6,6 +6,56 @@
 ---
 
 
+## v3.0.9 — 2026-12-28
+
+> 全面审查后的系统修复批次：主线程清掉所有同步重活；钩子瘦身、IPC 队列与锁屏门控收口；
+> 剪贴板历史去抖落盘；OCR 推送/编码/抓屏减内存；启动归还前台并加系统通知；
+> 前端热键与配色收成单一来源。
+
+### 主线程与 IPC
+
+- `verify_github_token`、`github_rate_state`、`update_restart`、`restore_backup_file`、
+  `import_config`、`backup_info`、`clean_old_backups`、`autostart_state`、`autostart_repair`
+  全部改为 `async`（同步网络/读盘/解密/扫目录不再压在主线程上）。
+- IPC 队列加 512 上限，溢出淘汰最老一条并回明确错误；同步命令分支也 `catch_unwind`；
+  锁屏门控在 `run_ipc` 统一检查并只放行白名单命令。
+- `BUILDER_WIN_EVENT`（全局窗口事件）接通；`WebContext` 改为全进程单例，不再每窗 `Box::leak`。
+- 新增跨模块守卫测试：其它 11 个模块里的同步命令禁止包含睡眠/同步网络/等子进程/同步读盘。
+
+### 钩子与输入
+
+- 钩子回调不再查 `text_surface_at`，挪到消费线程；位移快照随 `Ev::Up` 携带，消除跨手势竞态。
+
+### 启动 / 弹出 / 通知
+
+- 建完横条窗后把前台归还给原来的外部窗口，避免启动后被屏外横条窗占住激活状态。
+- 每次启动发一条 Windows 原生通知（托盘 `NIF_INFO`）；隔离/压测实例与全新安装引导时跳过；
+  `trayhost::balloon` 返回是否成功，失败退回应用内提示。
+
+### 配置与资源
+
+- `broadcast()` 按已开窗口决定构造全量/脱敏/轻量三种形状；新增 `config_view_lite()`
+  轻量视图跳过目录图标扫描；`ICON_URL_CACHE` 上限 256；改主题先作废 800ms 主题记忆。
+
+### 剪贴板与历史
+
+- 历史轮询走 `clipboard_poll_text()`（`try_lock` + 延迟还原期间不读）；延迟还原持锁。
+- 剪贴板历史落盘改为 300ms 去抖 + 后台写线程，清空/关掉落盘作废在途写，退出时同步 flush。
+
+### OCR
+
+- 取消框选作废在途识别（代次 +1）；新增分段展示文本缓存；结果图 `Arc` 共享 + data URL 缓存 +
+  只在图片变化帧带 `image`；`qs://ocr-text` 与当前文字相同则跳过重渲染。
+- base64 直接写入目标缓冲（`push_base64` / 就地 urlencode / 查表 hex）；抓屏复用 GDI 资源；
+  微信 OCR 临时图写完即关句柄并由 `Drop` 清理。
+
+### 其它
+
+- `win::run_hidden` 加 8 秒超时与双管道抽取线程，超时强杀并记日志。
+- 前端 `qsHotkeyMatches` / `qsHashColor` 统一到 `shared.js`；设置页热键录制补 IME/长按守卫；
+  `w-ocrDep` 错误串补 HTML 转义；横条 `unhandledrejection` 给可见提示；
+  CSS 强调色回退统一为 `#3B7DFF`；`theme.css` 清掉两处裸 CR。
+
 ## v3.0.2 — 2026-12-03
 
 > 修复 v3.0.1 引入的方形背景回归：横条与网格页回到普通的实色圆角底板，不再使用任何系统材质。

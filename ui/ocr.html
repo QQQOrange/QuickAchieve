@@ -1784,7 +1784,11 @@ listen('qs://ocr-result', (ev) => {
         syncPlanFromParts(p.parts);
     }
     ocrCombined = String(p.text || '');
-    setImage(String(p.image || ''));
+    // 后端同一张图的后续帧不再重复带 image（省掉每次推一份 1MB 级 base64），
+    // 没带这个字段就保留当前图片；带了空串才表示这次真的没有图。
+    if (Object.prototype.hasOwnProperty.call(p, 'image')) {
+        setImage(String(p.image || ''));
+    }
     renderResultText();
     setNote(String(p.note || ''));
     // 新结果 = 后端把按钮的临时覆盖清回了**设置里的默认**（见 ocr_region 里
@@ -1805,7 +1809,11 @@ function syncCleanBtnsFromConf() {
 
 // 老通道：只有文字（没有分段数据，走合并文本）
 listen('qs://ocr-text', (ev) => {
-    ocrCombined = String(ev.payload || '');
+    const t = String(ev.payload || '');
+    // 后端每帧会先推 qs://ocr-result（同一份 text 已经渲染过），紧接着再推
+    // 这条老通道；文字没变就别再整页重渲染一次
+    if (t === ocrCombined) return;
+    ocrCombined = t;
     renderResultText();
 });
 

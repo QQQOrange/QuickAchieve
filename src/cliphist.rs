@@ -22,7 +22,7 @@
 //! 不用低级钩子，是因为"读剪贴板"本身就要开剪贴板（钩子里绝对不能干这个）。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// 一条历史。
@@ -109,7 +109,7 @@ pub fn set_cfg(c: HistCfg) -> Result<(), String> {
      * 磁盘上永远不删**。用户以为"我关了、什么都没有"，实际上历史还躺在那儿。
      * 这是隐私问题，不是小事。 */
     if removes_disk_copy(&c) {
-        let _ = std::fs::remove_file(hist_path());
+        drop_disk_file();
     }
     trim(c.max);
     Ok(())
@@ -132,7 +132,7 @@ pub fn clear() {
     if let Ok(mut s) = last_seen().lock() {
         s.clear();
     }
-    let _ = std::fs::remove_file(hist_path());
+    drop_disk_file();
     crate::win::log("cliphist: 已清空");
 }
 
@@ -148,7 +148,46 @@ fn trim(max: usize) {
     }
 }
 
-fn save_to_disk() {
+/* v3.0.9：落盘改成「去抖 + 后台线程写」。
+ *
+ * 原来 `save_to_disk` 在调用线程里同步做 `serde_json::to_vec(全量)` +
+ * `write_atomic` —— 每复制一条就把整份历史（上限 200 条 × 20000 字，
+ * 最坏 4MB）重写一遍。收 `set_cfg` → `trim` 也走这里，改一个设置
+ * 又重写一次。现在调用方只发一个通知，真正的快照与写盘交给
+ * `qs-cliphist-io` 线程，300ms 窗口内的连续变更合并成一次 I/O。
+ *
+ * 并发约定（防「清空后又被写回」）：
+ *   · 写盘全程持 `WRITE_LOCK`；
+ *   · 删盘（清空 / 关掉落盘）先 `EPOCH += 1` 再拿 `WRITE_LOCK` 删文件；
+ *   · 写线程在拿锁后重新核对 `EPOCH` 与设置，发现已被作废就放弃这次写。
+ */
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+const SAVE_DEBOUNCE_MS: u64 = 300;
+
+fn writer() -> &'static std::sync::mpsc::Sender<()> {
+    static TX: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("qs-cliphist-io".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(SAVE_DEBOUNCE_MS));
+                    while rx.try_recv().is_ok() {}
+                    let epoch = EPOCH.load(Ordering::SeqCst);
+                    let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                    if EPOCH.load(Ordering::SeqCst) != epoch || removes_disk_copy(&cfg()) {
+                        continue;
+                    }
+                    write_snapshot();
+                }
+            });
+        tx
+    })
+}
+
+fn write_snapshot() {
     let items: Vec<Entry> = buf()
         .lock()
         .map(|b| b.iter().cloned().collect())
@@ -156,6 +195,27 @@ fn save_to_disk() {
     if let Ok(s) = serde_json::to_vec(&items) {
         let _ = crate::config::write_atomic(&hist_path(), &s);
     }
+}
+
+/// 作废在途写盘并删掉磁盘副本（调用方不需要持锁）。
+fn drop_disk_file() {
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+    let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = std::fs::remove_file(hist_path());
+}
+
+fn save_to_disk() {
+    let _ = writer().send(());
+}
+
+/// 退出前同步落盘一次（`shutdown_common` 调）—— 去抖窗内还没来得及写的
+/// 最后一条历史不能因为进程退出而丢。
+pub fn flush_now() {
+    if removes_disk_copy(&cfg()) {
+        return;
+    }
+    let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    write_snapshot();
 }
 
 /// 启动：读设置（+ 读回上次的历史，前提是开了"落盘"）。
@@ -198,7 +258,9 @@ fn poll_once() {
     if !c.enabled {
         return;
     }
-    let Some(text) = crate::clip::read_text_any_within(1) else {
+    /* v3.0.9：走 `crate::clipboard_poll_text` —— 和取词共用 `CLIP_LOCK`、
+     * 且在有待还原快照时不读（见那边的注释）。 */
+    let Some(text) = crate::clipboard_poll_text() else {
         return;
     };
     let text = text.trim().to_string();

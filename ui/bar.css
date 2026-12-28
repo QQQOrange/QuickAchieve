@@ -705,7 +705,7 @@ transition: background-color .14s ease, opacity .22s ease;
    这样能一眼看出"它会落到哪"，而不是整条横条跟着乱跳。 */
 .ico.dragging {
     opacity: .32;
-    outline: 1.5px dashed var(--qs-accent, #4C8DFF);
+    outline: 1.5px dashed var(--qs-accent, #3B7DFF);
     outline-offset: -1.5px;
     transform: none !important;
 }
@@ -726,9 +726,9 @@ transition: background-color .14s ease, opacity .22s ease;
    用 outline 而不是 border：border 会改变盒子尺寸，横条会跟着跳 1~2px
    （横条宽度是 max-content，任何一颗变宽整条都要重排）。 */
 .ico.picked {
-    outline: 2px solid var(--qs-accent, #4C8DFF);
+    outline: 2px solid var(--qs-accent, #3B7DFF);
     outline-offset: -2px;
-    background: color-mix(in srgb, var(--qs-accent, #4C8DFF) 18%, transparent);
+    background: color-mix(in srgb, var(--qs-accent, #3B7DFF) 18%, transparent);
     color: var(--qs-fg);
     transform: translateY(-1px);
 }
@@ -787,7 +787,7 @@ transition: background-color .14s ease, opacity .22s ease;
 /* 「打开直达链接」：不要再用 🔗 emoji —— 它按系统字体渲染，深浅主题下
  * 对比度很低，用户会以为"横条里没有链接图标"。用内联 SVG 固定线条与颜色。 */
 .ico.qs-link {
-    color: var(--qs-accent, #4C8DFF);
+    color: var(--qs-accent, #3B7DFF);
 }
 
 .ico.qs-link > svg {
@@ -803,9 +803,9 @@ transition: background-color .14s ease, opacity .22s ease;
 }
 
 .ico.qs-link:hover {
-    color: var(--qs-accent, #4C8DFF);
-    background-color: color-mix(in srgb, var(--qs-accent, #4C8DFF) 14%, transparent);
-    border-color: color-mix(in srgb, var(--qs-accent, #4C8DFF) 28%, transparent);
+    color: var(--qs-accent, #3B7DFF);
+    background-color: color-mix(in srgb, var(--qs-accent, #3B7DFF) 14%, transparent);
+    border-color: color-mix(in srgb, var(--qs-accent, #3B7DFF) 28%, transparent);
 }
 
 /* 「定义不完整」的格子（快捷键没按键序列 / 搜索类没地址）。
@@ -846,7 +846,7 @@ transition: background-color .14s ease, opacity .22s ease;
          · 滑块 18px → 外框 18px、徽标 15px（弧线平行，不打架）
        `max(0px, ...)` 是为了 clip 到非负（3px 滑块时算出来是 0，正好）。 */
     border-radius: max(0px, calc(var(--qs-icon-r, var(--qs-radius, 9px)) - 3px));
-    background-color: var(--lt-color, #6B7280);
+    background-color: var(--lt-color, #3B7DFF);
     color: #FFFFFF;
     font-size: 13px;
     font-weight: 600;
@@ -1947,8 +1947,8 @@ transition: background-color .14s ease, opacity .22s ease;
 .bar.qs-grid .qs-gcell.qs-gempty:hover {
     opacity: 1;
     background: var(--qs-hover);
-    border-color: var(--qs-accent, #2563EB);
-    color: var(--qs-accent, #2563EB);
+    border-color: var(--qs-accent, #3B7DFF);
+    color: var(--qs-accent, #3B7DFF);
 }
 
 .bar.qs-grid .qs-gcell.qs-gempty .qs-gplus {
@@ -1984,8 +1984,8 @@ transition: background-color .14s ease, opacity .22s ease;
 /* 编辑态：空位的 "+" 亮起来（比只读时更明显，暗示"现在能加"） */
 .bar.qs-grid.qs-gedit .qs-gcell.qs-gempty {
     opacity: 1;
-    border-color: var(--qs-accent, #2563EB);
-    color: var(--qs-accent, #2563EB);
+    border-color: var(--qs-accent, #3B7DFF);
+    color: var(--qs-accent, #3B7DFF);
 }
 
 /* ---------------- 添加内容面板（点空格子弹出） ----------------
@@ -2090,7 +2090,7 @@ transition: background-color .14s ease, opacity .22s ease;
 }
 
 .qs-gpick-search:focus {
-    border-color: var(--qs-accent, #2563EB);
+    border-color: var(--qs-accent, #3B7DFF);
 }
 
 /* 过滤胶囊：全部 / 内置功能 / 智能直达 / 收藏夹 / 模型 / 网页引擎 / 软件引擎 / 快捷键 */
@@ -2120,8 +2120,8 @@ transition: background-color .14s ease, opacity .22s ease;
 }
 
 .qs-gpick-filt.on {
-    background: var(--qs-accent, #2563EB);
-    border-color: var(--qs-accent, #2563EB);
+    background: var(--qs-accent, #3B7DFF);
+    border-color: var(--qs-accent, #3B7DFF);
     color: #fff;
 }
 
@@ -2272,7 +2272,7 @@ transition: background-color .14s ease, opacity .22s ease;
 
 .qs-gpick-chip:hover {
     background: var(--qs-hover);
-    border-color: var(--qs-accent, #2563EB);
+    border-color: var(--qs-accent, #3B7DFF);
 }
 
 .qs-gpick-chip.is-added {
@@ -2312,7 +2312,7 @@ transition: background-color .14s ease, opacity .22s ease;
 
 .qs-gpick-chip.is-added .qs-gpick-nm::after {
     content: ' ✓';
-    color: var(--qs-accent, #2563EB);
+    color: var(--qs-accent, #3B7DFF);
 }
 
 .qs-gpick-foot {
