@@ -6,6 +6,30 @@
 ---
 
 
+## v3.0.11 — 2026-12-28
+
+> 修复横条右键回归：横条显示后右键点击横条应直接展开「更多引擎」页。
+> 根因是钩子主路在本机收不到 WM_RBUTTONDOWN，唯一生效的 70ms 轮询兜底会漏掉快速右键；
+> 轮询收紧到 10ms，并在页面里补了不经过全局钩子的 mousedown（按下沿）兜底。
+
+### 横条右键修复
+
+- `src/main.rs` `spawn_bar_away_guard`：横条显示时的采样间隔 `TICK_SHOWN_MS` 70ms → 10ms；
+  轮询命中右键按下沿后按落点分流：落在横条实体发 `qs://rclick`，落在横条外收起横条
+  （收藏面板钉住时忽略），与 `Ev::RDown` 臂语义一致。
+- `ui/bar.js`：`qs://rclick` 的判定抽成 `handleBarRclick(x, y, src)`，钩子 / 轮询 / 页面内
+  三条来源共用同一套逻辑与 150ms 去重窗；新增 `mousedown`（button===2，按下沿）页面内兜底，
+  `contextmenu` 只在没有对应 mousedown 时兜底并始终压掉原生菜单；`inBarHitBox` 与 Rust
+  `is_bar_inner` 使用同一套包围盒（透明留白不算横条）。
+- 回归护栏：`v3011_rclick_guard` 两条 Rust 静态断言（采样间隔 <= 20ms、横条内外两种落点
+  分支都在）；`tools/test-ui.js` 新增 6 条 jsdom 用例覆盖页面内右键兜底与去重。
+
+### 测试
+
+- `cargo test -- --test-threads=1`：593 passed / 0 failed / 3 ignored（含新增 v3011_rclick_guard 两条护栏）
+- `node tools/test-ui.js`：890 / 890 通过；`tools/test-pages.js` 56 / 56；
+  `check-all.js` / `theme-consistency-check.js` / `check-cmd-map.js` 全部通过。
+
 ## v3.0.10 — 2026-12-28
 
 > 收尾版：修 binwatch 在旧 exe 被改名 `.old-*` 后永不交班；自动取色改后台异步判定；

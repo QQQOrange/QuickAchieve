@@ -1895,6 +1895,71 @@ async function testBar() {
         await fireRclick($('bar'));
         ok('紧接着右键仍然能打开面板（不会"没反应"）', $('panel').hidden === false);
 
+        /* ③h v3.0.11：**页面内右键按下沿**（mousedown button===2）兜底 ——
+         * 钩子主路在别的鼠标钩子面前可能整条收不到，这条不经过全局钩子。
+         * jsdom 没有布局，先把 #bar 的包围盒桩出来（和 Rust is_bar_inner 同一块）。 */
+        {
+            const barEl2 = $('bar');
+            const origRect = barEl2.getBoundingClientRect;
+            barEl2.getBoundingClientRect = () => ({
+                left: 100, top: 100, right: 300, bottom: 140,
+                width: 200, height: 40, x: 100, y: 100,
+            });
+            const rmbDown = (x, y) => barEl2.dispatchEvent(new w.MouseEvent('mousedown', {
+                bubbles: true, cancelable: true, button: 2, clientX: x, clientY: y,
+            }));
+            hit = barEl2;
+
+            // 面板关着 + 右键按在横条包围盒里 → 直接展开「更多引擎」页
+            $('panel').hidden = true;
+            $('menu').hidden = true;
+            await wait(200);
+            rmbDown(150, 120);
+            await flush();
+            ok('页面内右键按下沿（包围盒内）→ 更多引擎页展开', $('panel').hidden === false);
+            ok('  且不是收藏模式', !$('panel').classList.contains('fav-mode'));
+
+            // 包围盒外的透明留白：页面这条路不抢（交给 Rust 按"点外面"收起）
+            $('panel').hidden = true;
+            await wait(200);
+            rmbDown(10, 10);
+            await flush();
+            ok('留白区（包围盒外）右键按下不触发页面兜底', $('panel').hidden === true);
+
+            // 同一手势的 contextmenu 在抬起时才来：不能把刚开好的面板又点出菜单/
+            // 或在面板展开后按新坐标重新判定（只压原生菜单）
+            $('panel').hidden = true;
+            await wait(200);
+            rmbDown(150, 120);
+            await flush();
+            ok('（准备）按下沿已展开面板', $('panel').hidden === false);
+            barEl2.dispatchEvent(new w.MouseEvent('contextmenu', {
+                bubbles: true, cancelable: true, clientX: 150, clientY: 120,
+            }));
+            await flush();
+            ok('  紧随其后的 contextmenu 不再二次触发（菜单没弹出来）', $('menu').hidden === true);
+
+            // 只有 contextmenu、没有 mousedown 的设备（触屏长按等）仍能兜底
+            $('panel').hidden = true;
+            await wait(900);   // 跨过 800ms 的"同一手势"窗口
+            barEl2.dispatchEvent(new w.MouseEvent('contextmenu', {
+                bubbles: true, cancelable: true, clientX: 150, clientY: 120,
+            }));
+            await flush();
+            ok('只有 contextmenu 时也兜底展开更多引擎页', $('panel').hidden === false);
+
+            barEl2.getBoundingClientRect = origRect;
+            // 面板打开会把焦点送进 #q（jsdom 里 activeElement 会让 matches(':hover')
+            // 误报 true，后面的淡度用例会因此一直判定"指针悬停"）；把焦点还回去。
+            const ae = w.document.activeElement;
+            if (ae && ae !== w.document.body && typeof ae.blur === 'function') ae.blur();
+            // jsdom 的选择器引擎把「最近一次 mousedown 的落点」当成 :hover 命中，
+            // 这里补一发落在 body 上的 mouseup 把最近事件挪走，否则后面淡度用例
+            // 里的 `bar.matches(':hover')` 会一直误报 true（横条被当成指针悬停）。
+            w.document.body.dispatchEvent(new w.MouseEvent('mouseup', { bubbles: true }));
+            barEl2.dispatchEvent(new w.Event('mouseleave'));
+        }
+
         delete w.document.elementFromPoint;
     }
 

@@ -2378,18 +2378,17 @@ btnOcr.addEventListener('click', (e) => {
     invoke('ocr_start').catch(() => {});
 });
 
-// 右键菜单：钩子驱动为主（DOM 的 contextmenu **不再兜底**，理由见下）。
-let lastMenuAt = 0;   // 钩子那条路的去重时间戳（见下面 qs://rclick）
+// 右键菜单去重时间戳（钩子 / 轮询 / 页面内 mousedown 三条来源共用，见 handleBarRclick）。
+let lastMenuAt = 0;
 
-/* ⚠ 这里**只压掉 WebView2 的原生右键菜单，不再兜底开我们的菜单**。
+/* ⚠ 这里**只压掉 WebView2 的原生右键菜单**。
  *
- * 以前这里还会 `openMenuOnce(...)` 兜一次底（怕钩子那条路没到）。但 Windows 上
- * contextmenu 是**右键抬起**时才触发的 —— 于是松手瞬间会用「窗口已经变大/挪位
- * 之后」的 clientX/clientY 把菜单整个重建一遍（openMenu 第一句就是
- * menuEl.textContent = ''，菜单项全清空重来）。用户看到的就是
- * 「按住鼠标菜单在、一松开菜单就没了，根本点不进去」（本次反馈的第 3 条）。
- * 菜单一律由 Rust 全局钩子的 RDown 驱动 —— 那条路本来就比 DOM 可靠
- * （无激活浮层上 WebView2 的 contextmenu 时有时无），不需要兜底。 */
+ * 以前这里落过 `openMenuOnce(...)` 兜底（怕钩子那条路没到），结果是 Windows 上
+ * contextmenu 在**右键抬起**时才触发 —— 那时窗口可能已因菜单/面板展开而变大
+ * 挪位，clientX/clientY 对不上，菜单被整个重建一遍（openMenu 第一句就是
+ * menuEl.textContent = ''），表现为「按住有菜单、一松开就没了」。
+ * v3.0.11 的页面内兜底改挂 **mousedown（按下沿）**，与钩子/轮询共用同一套
+ * 判定与去重窗，见下面 `handleBarRclick` 那段。 */
 document.addEventListener('contextmenu', (e) => {
     e.preventDefault();
 }, true);
@@ -6769,18 +6768,28 @@ function startFavResize(e, dir) {
     window.addEventListener('blur', onUp);
 }
 
-// 右键菜单由 Rust 的全局钩子驱动（WebView2 的 contextmenu 在无激活浮层上
-// 不可靠）。钩子把窗口内 CSS 坐标发过来，这里用 elementFromPoint 找按钮。
-listen('qs://rclick', (ev) => {
-    const p = ev.payload || {};
-    const x = Number(p.x) || 0;
-    const y = Number(p.y) || 0;
+/* 右键菜单：Rust 钩子 / 轮询 + 页面内按下沿，几条路共用一套判定。
+ *
+ * v3.0.11 修的是「右键横条没有任何反应」：真实日志显示钩子主路
+ * （Rust WH_MOUSE_LL → Ev::RDown → qs://rclick）在用户机器上从来没到过
+ * （`rdown on bar` 一条都没有），本机唯一生效的是 70ms 一次的轮询兜底 ——
+ * 而它又常把一次快速右键整段漏在两次采样之间。现在 Rust 侧轮询收紧到
+ * 10ms，页面这边再加一条不经过任何全局钩子的路：右键**按下**（mousedown
+ * button===2）就落在横条窗口自己身上，直接进同一套判定。
+ *
+ * 几条路共用 `lastMenuAt` 去重窗（150ms）：正常环境钩子和页面两边都会到，
+ * 第二发被去重吞掉，不会重复开菜单 / 把刚打开的菜单又关掉。
+ *
+ * 只认「按下沿」：contextmenu 是抬起时才发的，那时窗口可能已因菜单/面板
+ * 展开而变大挪位，clientX/Y 对不上 —— 正是以前「按住有菜单、一松开就没」
+ * 的根因。contextmenu 只在没收到对应 mousedown 时（触屏长按等）才兜底。 */
+function handleBarRclick(x, y, src) {
     // ⚠ 先查重、再决定要不要动现有菜单。以前是先把菜单藏起来再查重，
     //   150ms 内的重复事件（右键抬起等）会把菜单藏掉又不重开 ——
     //   用户看到的就是「按住右键有菜单、一松开就消失」。
     const now = performance.now();
     if (now - lastMenuAt < 150) {
-        invoke('log_msg', { msg: `rclick-hook dedup at ${Math.round(x)},${Math.round(y)}` }).catch(() => {});
+        invoke('log_msg', { msg: `rclick-${src} dedup at ${Math.round(x)},${Math.round(y)}` }).catch(() => {});
         return;
     }
     lastMenuAt = now;
@@ -6788,7 +6797,7 @@ listen('qs://rclick', (ev) => {
     const el = document.elementFromPoint(x, y);
     const btn = el && el.closest ? el.closest('button') : null;
     const name = btn && btn.classList.contains('engine') ? btn.dataset.engine : null;
-    invoke('log_msg', { msg: `rclick-hook at ${Math.round(x)},${Math.round(y)} engine=${name}` }).catch(() => {});
+    invoke('log_msg', { msg: `rclick-${src} at ${Math.round(x)},${Math.round(y)} engine=${name}` }).catch(() => {});
 
     /* v2.23.51：**右键的语义分两种状态，按"面板开没开"决定**（用户口径改定）。
      *
@@ -6820,7 +6829,47 @@ listen('qs://rclick', (ev) => {
     }
     if (el && el.closest && (el.closest('#panel') || el.closest('#menu'))) return;
     // 面板开着 + 右键横条空白处：保持原样
+}
+
+/* 点击点是否落在横条当前**可见实体**的包围盒里 —— 和 Rust `is_bar_inner`
+ * 同一套盒子（pushLayout 上报的 rects：胶囊 / 面板 / 菜单 / 包裹菜单）。
+ * 透明留白（窗口四周那圈 margin）不算横条：落在那里按"点外面"处理由
+ * Rust 收起，页面这条路不抢。 */
+function inBarHitBox(x, y) {
+    const rects = [];
+    if (!barEl.classList.contains('ghost')) rects.push(barEl.getBoundingClientRect());
+    if (!panelEl.hidden) rects.push(panelEl.getBoundingClientRect());
+    if (!menuEl.hidden) rects.push(menuEl.getBoundingClientRect());
+    if (wrapMenuEl && !wrapMenuEl.hidden) rects.push(wrapMenuEl.getBoundingClientRect());
+    return rects.some((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+}
+
+listen('qs://rclick', (ev) => {
+    const p = ev.payload || {};
+    handleBarRclick(Number(p.x) || 0, Number(p.y) || 0, 'hook');
 });
+
+/* 页面内兜底：右键按下沿（见上方注释）。横条窗口自己能收到的鼠标事件
+ * 不经过任何全局钩子，也就不怕别的钩子吞掉 WM_RBUTTONDOWN；坐标是视口
+ * CSS px，与 Rust 换算过来的窗口内 CSS 坐标同一坐标系（窗口藏起来时在
+ * 屏外不可点，自然只在横条已显示时触发）。 */
+let domRmbDownAt = -1e9;
+document.addEventListener('mousedown', (e) => {
+    if (e.button !== 2) return;
+    domRmbDownAt = performance.now();
+    if (inBarHitBox(e.clientX, e.clientY)) {
+        handleBarRclick(e.clientX, e.clientY, 'dom');
+    }
+}, true);
+document.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    // 同一手势的 mousedown 已处理过：抬起时不再触发（抬起时窗口可能已经挪位）
+    if (performance.now() - domRmbDownAt < 800) return;
+    // 只有 contextmenu、没有 mousedown 的设备（触屏长按等）才走这里兜底
+    if (inBarHitBox(e.clientX, e.clientY)) {
+        handleBarRclick(e.clientX, e.clientY, 'dom');
+    }
+}, true);
 
 listen('qs://hidden', () => {
     // 收起来了 —— 无操作计时器没有任何意义了，直接停（别让它在后台再发一次 hide）

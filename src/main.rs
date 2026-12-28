@@ -4038,7 +4038,16 @@ fn point_over_own_window(x: i32, y: i32, labels: &[&str]) -> bool {
 /// 面板开着的时候窗口本身会撑大，指针在面板里、或贴着面板边缘拖动都不会被收。
 fn spawn_bar_away_guard() {
     const TICK_HIDDEN_MS: u64 = 250;   // 横条收着时没必要勤看
-    const TICK_SHOWN_MS: u64 = 70;     // 显示时 70ms —— 手感上跟得住手
+    /* v3.0.11：显示时的拍子从 70ms 收紧到 10ms。
+     *
+     * 这条循环里的右键兜底是**本机唯一真正生效的右键检测**：真实日志里
+     * 钩子主路的 `rdown on bar` 从未出现过（别的鼠标钩子把 WM_RBUTTONDOWN
+     * 吃掉了），三次成功的右键全是 `rbtn poll` 打出来的。而 70ms 的采样间隔
+     * 配上一次 40~70ms 的快速右键，按下沿可能整段落在两次采样之间 ——
+     * 不漏才怪，用户看到的就是「右键横条没反应」（原生右键菜单又被压掉了）。
+     * 10ms 一拍只在横条可见期间跑，每拍只是 GetCursorPos + GetAsyncKeyState
+     * 两个微秒级查询，代价可忽略；人手最短的按压也远长于这个间隔。 */
+    const TICK_SHOWN_MS: u64 = 10;
     std::thread::Builder::new()
         .name("qs-baraway".into())
         .spawn(move || {
@@ -4105,19 +4114,30 @@ fn spawn_bar_away_guard() {
             }
             let c = win::cursor_pos();
             /* 右键兜底：钩子主路（hook.rs 的 Ev::RDown）即时；这里防别的
-             * 钩子把 WM_RBUTTONDOWN 吃掉。70ms 一次，最多多等一拍。 */
+             * 钩子把 WM_RBUTTONDOWN 吃掉。v3.0.11：10ms 一拍，按下沿必被采到。
+             * 落点分两种，与 `Ev::RDown` 臂保持同一套语义：
+             *   · 在横条实体（胶囊/面板/菜单）上 → 发 qs://rclick 给前端；
+             *   · 在横条外面 → 收起横条（钉住时忽略），别让右键点外面失效。 */
             let rdown = win::rbutton_down();
-            if rdown && !last_rbtn && is_bar_inner(c.x, c.y) {
-                if let Some(r) = win::window_rect(bar_hwnd()) {
-                    let scale = win::dpi_scale(bar_hwnd());
-                    let cx = (c.x - r.left) as f64 / scale;
-                    let cy = (c.y - r.top) as f64 / scale;
-                    win::log(&format!("rbtn poll -> css ({cx:.0},{cy:.0})"));
-                    let _ = app().emit_to(
-                        "bar",
-                        "qs://rclick",
-                        serde_json::json!({ "x": cx, "y": cy }),
-                    );
+            if rdown && !last_rbtn {
+                if is_bar_inner(c.x, c.y) {
+                    if let Some(r) = win::window_rect(bar_hwnd()) {
+                        let scale = win::dpi_scale(bar_hwnd());
+                        let cx = (c.x - r.left) as f64 / scale;
+                        let cy = (c.y - r.top) as f64 / scale;
+                        win::log(&format!("rbtn poll -> css ({cx:.0},{cy:.0})"));
+                        let _ = app().emit_to(
+                            "bar",
+                            "qs://rclick",
+                            serde_json::json!({ "x": cx, "y": cy }),
+                        );
+                    }
+                } else if is_bar_shown() {
+                    if FAV_PINNED.load(Ordering::SeqCst) {
+                        win::log("click-outside(rbtn poll): 收藏面板已钉住，忽略收起");
+                    } else {
+                        dismiss_bar();
+                    }
                 }
             }
             last_rbtn = rdown;
@@ -20194,3 +20214,68 @@ mod wechat_name_tests {
     }
 }
 
+/// v3.0.11：横条右键兜底轮询的回归护栏。
+///
+/// 本机唯一真正生效的右键检测是 `spawn_bar_away_guard` 里的轮询（别的鼠标
+/// 钩子吃掉了 WM_RBUTTONDOWN，日志里 `rdown on bar` 从未出现过，三次成功
+/// 全是 `rbtn poll`）。谁把采样间隔调回几十毫秒、或把「落到横条上发
+/// qs://rclick」那段删了，用户侧立刻就是「右键横条没反应」—— 所以用源码
+/// 断言钉死，改回去测试当场红。
+#[cfg(test)]
+mod v3011_rclick_guard {
+    /// 去掉整行注释（`//`、`/*`、`*` 开头的行），避免说明文字里的常量/关键字误伤。
+    fn code_of(src: &str) -> String {
+        src.lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("//") || t.starts_with("/*") || t.starts_with('*'))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn 右键轮询采样间隔必须足够密() {
+        let src = code_of(include_str!("main.rs"));
+        let line = src
+            .lines()
+            .find(|l| l.contains("const TICK_SHOWN_MS"))
+            .expect("找不到 TICK_SHOWN_MS 定义");
+        let val: u64 = line
+            .split('=')
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .map(|s| s.trim().replace('_', ""))
+            .and_then(|s| s.parse().ok())
+            .expect("TICK_SHOWN_MS 不是整数字面量");
+        assert!(
+            val <= 20,
+            "横条显示时的轮询间隔是 {val}ms —— 一次 40~70ms 的快速右键会整段落在\
+             两次采样之间，右键横条就没反应了（必须 <= 20ms）"
+        );
+    }
+
+    #[test]
+    fn 右键轮询必须覆盖横条内外两种落点() {
+        let src = code_of(include_str!("main.rs"));
+        let start = src
+            .find("fn spawn_bar_away_guard()")
+            .expect("找不到 spawn_bar_away_guard");
+        let tail = &src[start..];
+        let end = tail.find("\nfn ").unwrap_or(tail.len());
+        let body = &tail[..end];
+        assert!(
+            body.contains("rbtn poll -> css"),
+            "轮询里发 qs://rclick 的日志锚点没了 —— 这段是右键兜底的唯一产出"
+        );
+        assert!(
+            body.contains("qs://rclick"),
+            "轮询里必须仍向横条发 qs://rclick（右键横条 → 更多引擎页的入口）"
+        );
+        assert!(
+            body.contains("click-outside(rbtn poll)"),
+            "轮询必须补上「右键点在横条外面 → 收起横条」的兜底：\
+             钩子主路被别的钩子吃掉时它是唯一出路"
+        );
+    }
+}
